@@ -343,5 +343,183 @@ describe "Querious Arrow Flight SQL" do
         end
       end
     end
+
+    it "enforces prepared statement TTL & LRU max-handles cap and binds $1/? parameters safely with zero leaks" do
+      with_checked_pool do |pool|
+        ctx = Fiber::ExecutionContext::Parallel.new("flight-sql-params", maximum: 2)
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("score", Querious::Columnar::DataType.float64, nullable: false),
+        ])
+        batch = Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Utf8ViewArray.from_values(["alice", "O'Brien", "bob"], pool: pool),
+          Querious::Columnar::Float64Array.from_values([10.0, 42.0, 25.0], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+        tbl = session.register_batches("users", schema, [batch])
+
+        service = Querious::Flight::FlightSqlService.new(
+          session,
+          prepared_ttl: 80.milliseconds,
+          max_prepared_statements: 2,
+        )
+        server = Querious::Flight::FlightServer.new(service, host: "127.0.0.1", port: 0, pool: pool, exec_ctx: ctx)
+        server.start
+
+        client = Querious::Flight::FlightSqlClient.connect("127.0.0.1", server.port, pool: pool)
+        begin
+          # 1. Prepared statement with $1 and $2 positional parameters (including quote escaping!)
+          stmt = client.prepare("SELECT name, score FROM users WHERE name = $1 AND score >= $2")
+          stmt.parameter_schema.not_nil!.column_names.should eq(["$1", "$2"])
+
+          p_schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("p1", Querious::Columnar::DataType.utf8_view, nullable: false),
+            Querious::Columnar::Field.new("p2", Querious::Columnar::DataType.float64, nullable: false),
+          ])
+          p_batch1 = Querious::Columnar::RecordBatch.new(p_schema, [
+            Querious::Columnar::Utf8ViewArray.from_values(["O'Brien"], pool: pool),
+            Querious::Columnar::Float64Array.from_values([40.0], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          begin
+            stmt.set_parameters(p_batch1, pool)
+            _s, rows = stmt.execute
+            begin
+              rows.size.should eq(1)
+              rows[0]["name"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["O'Brien"])
+              rows[0]["score"].as(Querious::Columnar::Float64Array).to_a.should eq([42.0])
+            ensure
+              rows.each(&.release)
+            end
+          ensure
+            p_batch1.release
+          end
+
+          # Re-bind same prepared statement with different parameters
+          p_batch2 = Querious::Columnar::RecordBatch.new(p_schema, [
+            Querious::Columnar::Utf8ViewArray.from_values(["bob"], pool: pool),
+            Querious::Columnar::Float64Array.from_values([20.0], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          begin
+            stmt.set_parameters(p_batch2, pool)
+            _s, rows = stmt.execute
+            begin
+              rows.size.should eq(1)
+              rows[0]["name"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["bob"])
+            ensure
+              rows.each(&.release)
+            end
+          ensure
+            p_batch2.release
+          end
+
+          # 2. Prepared statement with `?` placeholder
+          q_stmt = client.prepare("SELECT name FROM users WHERE score > ? ORDER BY score ASC")
+          qp_schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("min_score", Querious::Columnar::DataType.float64, nullable: false),
+          ])
+          qp_batch = Querious::Columnar::RecordBatch.new(qp_schema, [
+            Querious::Columnar::Float64Array.from_values([20.0], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          begin
+            q_stmt.set_parameters(qp_batch, pool)
+            _s, rows = q_stmt.execute
+            begin
+              rows[0]["name"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["bob", "O'Brien"])
+            ensure
+              rows.each(&.release)
+            end
+          ensure
+            qp_batch.release
+          end
+
+          # 3. LRU max-handles cap = 2: creating a 3rd prepared statement evicts LRU (`stmt`), keeping `q_stmt` & `s3`!
+          service.prepared_statement_count.should eq(2)
+          s3 = client.prepare("SELECT COUNT(*) AS c FROM users")
+          service.prepared_statement_count.should eq(2)
+
+          # `stmt` was least recently used -> evicted!
+          expect_raises(Querious::Error, /grpc-status=13/) do
+            _s, b = stmt.execute
+            b.each(&.release)
+          end
+
+          # `s3` is still active
+          _s, b3 = s3.execute
+          b3[0]["c"].as(Querious::Columnar::Int64Array).to_a.should eq([3_i64])
+          b3.each(&.release)
+
+          # 4. TTL expiration after 80ms evicts remaining prepared handles cleanly
+          sleep 100.milliseconds
+          service.prepared_statement_count.should eq(0)
+          expect_raises(Querious::Error, /grpc-status=13/) do
+            _s, b = s3.execute
+            b.each(&.release)
+          end
+        ensure
+          client.close
+          server.stop
+          service.release_ingested
+          tbl.release
+        end
+      end
+    end
+
+    it "supports CancelQuery Flight SQL action wired to active query CancellationTokens" do
+      with_checked_pool do |pool|
+        ctx = Fiber::ExecutionContext::Parallel.new("flight-sql-cancel", maximum: 2)
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        ch = Channel(Querious::StreamMessage).new(4)
+        session.register_stream("slow_stream", schema, ch)
+
+        service = Querious::Flight::FlightSqlService.new(session)
+        server = Querious::Flight::FlightServer.new(service, host: "127.0.0.1", port: 0, pool: pool, exec_ctx: ctx)
+        server.start
+
+        client = Querious::Flight::FlightSqlClient.connect("127.0.0.1", server.port, pool: pool)
+        begin
+          # Push 1 initial batch so execute_stream returns schema + first batch and waits for more
+          b1 = Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+          ch.send(b1)
+
+          info, stream = client.execute_stream("SELECT v FROM slow_stream")
+          first = stream.next_message.as(Querious::Columnar::RecordBatch)
+          first["v"].as(Querious::Columnar::Int64Array).to_a.should eq([1_i64])
+          first.release
+
+          service.active_query_count.should eq(1)
+
+          # Send CancelQuery action on the same multiplexed HTTP/2 connection!
+          cancel_res = client.cancel_query(info)
+          cancel_res.should eq(Querious::Flight::CancelResult::Cancelled)
+
+          # Push a dummy watermark to wake ChannelStream if blocked on receive, or let cancellation trigger
+          ch.send(Querious::Watermark.new(100_i64)) rescue nil
+
+          expect_raises(Querious::Error, /grpc-status=1|cancelled/i) do
+            loop do
+              msg = stream.next_message
+              break if msg.is_a?(Querious::EndOfStream)
+              msg.release if msg.is_a?(Querious::Columnar::RecordBatch)
+            end
+          end
+          stream.close
+
+          # Cancelling an already-finished query returns NotCancellable
+          client.cancel_query(info).should eq(Querious::Flight::CancelResult::NotCancellable)
+        ensure
+          ch.close rescue nil
+          client.close
+          server.stop
+          service.release_ingested
+        end
+      end
+    end
   end
 end

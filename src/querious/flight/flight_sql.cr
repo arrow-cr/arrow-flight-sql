@@ -20,9 +20,12 @@ module Querious
     TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES = "#{FLIGHT_SQL_TYPE_URL_PREFIX}ActionCreatePreparedStatementResult"
     TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ  = "#{FLIGHT_SQL_TYPE_URL_PREFIX}ActionClosePreparedStatementRequest"
     TYPE_URL_DO_PUT_PREPARED_STATEMENT_RESULT     = "#{FLIGHT_SQL_TYPE_URL_PREFIX}DoPutPreparedStatementResult"
+    TYPE_URL_ACTION_CANCEL_QUERY_REQ              = "#{FLIGHT_SQL_TYPE_URL_PREFIX}ActionCancelQueryRequest"
+    TYPE_URL_ACTION_CANCEL_QUERY_RES              = "#{FLIGHT_SQL_TYPE_URL_PREFIX}ActionCancelQueryResult"
 
     ACTION_CREATE_PREPARED_STATEMENT = "CreatePreparedStatement"
     ACTION_CLOSE_PREPARED_STATEMENT  = "ClosePreparedStatement"
+    ACTION_CANCEL_QUERY              = "CancelQuery"
 
     # Official `arrow.flight.protocol.sql.SqlInfo` enum IDs.
     module SqlInfo
@@ -374,6 +377,59 @@ module Querious
       end
     end
 
+    # Official `arrow.flight.protocol.sql.ActionCancelQueryResult.CancelResult` enum.
+    enum CancelResult : Int32
+      Unspecified    = 0
+      Cancelled      = 1
+      Cancellable    = 2
+      NotCancellable = 3
+    end
+
+    struct ActionCancelQueryRequest
+      getter info : Bytes
+
+      def initialize(@info : Bytes)
+      end
+
+      def to_protobuf : Bytes
+        w = Protobuf::Writer.new
+        w.write_bytes_field(1, @info)
+        w.to_slice
+      end
+
+      def self.from_protobuf(bytes : Bytes) : ActionCancelQueryRequest
+        info = Bytes.empty
+        r = Protobuf::Reader.new(bytes)
+        r.each_field do |fn, wt|
+          fn == 1 ? (info = r.read_bytes) : r.skip(wt)
+        end
+        new(info)
+      end
+    end
+
+    struct ActionCancelQueryResult
+      getter result : CancelResult
+
+      def initialize(@result : CancelResult = CancelResult::Unspecified)
+      end
+
+      def to_protobuf : Bytes
+        w = Protobuf::Writer.new
+        w.write_varint_field(1, @result.value) if @result.value != 0
+        w.to_slice
+      end
+
+      def self.from_protobuf(bytes : Bytes) : ActionCancelQueryResult
+        code = 0_i32
+        r = Protobuf::Reader.new(bytes)
+        r.each_field do |fn, wt|
+          fn == 1 ? (code = r.read_varint.to_i32) : r.skip(wt)
+        end
+        res = CancelResult.from_value?(code) || CancelResult::Unspecified
+        new(res)
+      end
+    end
+
     struct CommandGetCatalogs
       def to_protobuf : Bytes
         Bytes.empty
@@ -618,15 +674,49 @@ module Querious
     class FlightSqlService
       include FlightService
 
-      private record PreparedEntry,
-        sql : String,
-        plan : LogicalPlan,
-        schema : Columnar::Schema
+      DEFAULT_PREPARED_TTL            = 15.minutes
+      DEFAULT_MAX_PREPARED_STATEMENTS = 1024
+
+      private class PreparedEntry
+        getter sql : String
+        property plan : LogicalPlan?
+        property schema : Columnar::Schema
+        getter param_count : Int32
+        property last_accessed : Time::Instant
+        property bound_params : Columnar::RecordBatch?
+
+        def initialize(
+          @sql : String,
+          @plan : LogicalPlan?,
+          @schema : Columnar::Schema,
+          @param_count : Int32 = 0,
+          @last_accessed : Time::Instant = Time.instant,
+          @bound_params : Columnar::RecordBatch? = nil,
+        )
+        end
+
+        def bind(batch : Columnar::RecordBatch?) : Nil
+          if old = @bound_params
+            old.release
+          end
+          @bound_params = batch
+          @last_accessed = Time.instant
+        end
+
+        def release : Nil
+          if b = @bound_params
+            @bound_params = nil
+            b.release
+          end
+        end
+      end
 
       getter session : Session
       getter location_uri : String
       getter server_name : String
       getter server_version : String
+      getter prepared_ttl : Time::Span
+      getter max_prepared_statements : Int32
 
       @mutex = Mutex.new
       @prepared = {} of String => PreparedEntry
@@ -634,6 +724,7 @@ module Querious
       @extra_catalogs = [] of String
       @ingested_tables = [] of MemoryTable
       @actions = {} of String => Proc(Bytes, Array(ActionResult))
+      @active_queries = {} of String => Array(CancellationToken)
 
       def initialize(
         @session : Session,
@@ -641,8 +732,29 @@ module Querious
         @server_name : String = "Querious",
         @server_version : String = Querious::VERSION,
         extra_catalogs : Array(String) = [] of String,
+        @prepared_ttl : Time::Span = DEFAULT_PREPARED_TTL,
+        @max_prepared_statements : Int32 = DEFAULT_MAX_PREPARED_STATEMENTS,
       )
         @extra_catalogs = extra_catalogs.dup
+      end
+
+      def prepared_statement_count : Int32
+        evicted, count = @mutex.synchronize do
+          ev = evict_expired_locked
+          {ev, @prepared.size}
+        end
+        evicted.each(&.release)
+        count
+      end
+
+      def evict_expired_prepared_statements : Int32
+        evicted = @mutex.synchronize { evict_expired_locked }
+        evicted.each(&.release)
+        evicted.size
+      end
+
+      def active_query_count : Int32
+        @mutex.synchronize { @active_queries.values.sum(&.size) }
       end
 
       def register_action(type : String, &block : Bytes -> Array(ActionResult)) : Nil
@@ -692,9 +804,10 @@ module Querious
       end
 
       def do_get(ticket : Ticket) : RecordBatchStream
+        ticket_key = ticket.ticket.hexstring
         if any = ProtobufAny.unpack?(ticket.ticket)
           if any.type_url.starts_with?(FLIGHT_SQL_TYPE_URL_PREFIX)
-            return flight_sql_do_get(any)
+            return flight_sql_do_get(any, ticket_key)
           end
         end
 
@@ -707,7 +820,7 @@ module Querious
                else
                  @session.sql(raw)
                end
-        @session.execute_stream(plan)
+        execute_tracked_query(ticket_key, plan.build)
       end
 
       def do_put(
@@ -719,8 +832,31 @@ module Querious
           if any = ProtobufAny.unpack?(descriptor.cmd)
             if any.type_url == TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
               cmd = CommandPreparedStatementQuery.from_protobuf(any.value)
-              lookup_prepared!(cmd.prepared_statement_handle)
-              batches.each(&.release)
+              param_batch : Columnar::RecordBatch? = nil
+              batches.each do |b|
+                if param_batch.nil? && b.row_count > 0
+                  param_batch = b
+                else
+                  b.release
+                end
+              end
+
+              begin
+                entry = lookup_prepared!(cmd.prepared_statement_handle)
+                if pb = param_batch
+                  effective_sql = substitute_parameters(entry.sql, pb)
+                  new_plan = @session.sql(effective_sql).build
+                  @mutex.synchronize do
+                    entry.bind(pb)
+                    entry.plan = new_plan
+                    entry.schema = new_plan.schema
+                  end
+                  param_batch = nil # ownership transferred to entry
+                end
+              ensure
+                param_batch.try(&.release)
+              end
+
               res = DoPutPreparedStatementResult.new(cmd.prepared_statement_handle)
               return PutResult.new(ProtobufAny.pack(TYPE_URL_DO_PUT_PREPARED_STATEMENT_RESULT, res.to_protobuf))
             end
@@ -746,18 +882,55 @@ module Querious
             raise Error.new("Expected #{TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ}, got #{any.type_url.inspect}")
           end
           req = ActionCreatePreparedStatementRequest.from_protobuf(any.value)
-          plan = @session.sql(req.query).build
+          param_count = count_sql_placeholders(req.query)
+
+          plan : LogicalPlan? = nil
+          ds_schema : Columnar::Schema
+          param_schema_bytes = Bytes.empty
+
+          if param_count == 0
+            p = @session.sql(req.query).build
+            plan = p
+            ds_schema = p.schema
+          else
+            # Build parameter schema ($1..$N) and try planning with NULL placeholders to infer dataset_schema
+            p_fields = Array(Columnar::Field).new(param_count) do |i|
+              Columnar::Field.new("$#{i + 1}", Columnar::DataType.utf8_view, nullable: true)
+            end
+            param_schema_bytes = WireCodec.encode_schema(Columnar::Schema.new(p_fields))
+
+            ds_schema = begin
+              probe_sql = substitute_placeholder_literals(req.query, Array(String).new(param_count, "NULL"))
+              @session.sql(probe_sql).build.schema
+            rescue
+              Columnar::Schema.new([] of Columnar::Field)
+            end
+          end
+
           handle_str = "qps-#{@next_handle_id.add(1)}"
           handle_bytes = handle_str.to_slice.dup
+          entry = PreparedEntry.new(req.query, plan, ds_schema, param_count)
 
+          evicted = [] of PreparedEntry
           @mutex.synchronize do
-            @prepared[handle_str] = PreparedEntry.new(req.query, plan, plan.schema)
+            evicted.concat(evict_expired_locked)
+            while @max_prepared_statements > 0 && @prepared.size >= @max_prepared_statements
+              if oldest_key = @prepared.first_key?
+                if old_entry = @prepared.delete(oldest_key)
+                  evicted << old_entry
+                end
+              else
+                break
+              end
+            end
+            @prepared[handle_str] = entry
           end
+          evicted.each(&.release)
 
           res = ActionCreatePreparedStatementResult.new(
             prepared_statement_handle: handle_bytes,
-            dataset_schema: WireCodec.encode_schema(plan.schema),
-            parameter_schema: Bytes.empty
+            dataset_schema: WireCodec.encode_schema(ds_schema),
+            parameter_schema: param_schema_bytes
           )
           packed = ProtobufAny.pack(TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES, res.to_protobuf)
           [ActionResult.new(packed)]
@@ -768,10 +941,13 @@ module Querious
           end
           req = ActionClosePreparedStatementRequest.from_protobuf(any.value)
           handle_str = String.new(req.prepared_statement_handle)
-          @mutex.synchronize do
-            @prepared.delete(handle_str)
-          end
+          removed = @mutex.synchronize { @prepared.delete(handle_str) }
+          removed.try(&.release)
           [] of ActionResult
+        when ACTION_CANCEL_QUERY
+          cancel_res = handle_cancel_query(action.body)
+          packed = ProtobufAny.pack(TYPE_URL_ACTION_CANCEL_QUERY_RES, cancel_res.to_protobuf)
+          [ActionResult.new(packed)]
         when "health"
           [ActionResult.new("ok".to_slice)]
         else
@@ -779,11 +955,80 @@ module Querious
         end
       end
 
-      # Releases all `MemoryTable`s ingested via `DoPut`.
+      # Releases all `MemoryTable`s ingested via `DoPut` and all prepared statement bound batches.
       def release_ingested : Nil
+        entries = [] of PreparedEntry
         @mutex.synchronize do
           @ingested_tables.each(&.release)
           @ingested_tables.clear
+          @prepared.each_value { |e| entries << e }
+          @prepared.clear
+        end
+        entries.each(&.release)
+      end
+
+      private def handle_cancel_query(body : Bytes) : ActionCancelQueryResult
+        info_bytes = if any = ProtobufAny.unpack?(body)
+                       if any.type_url == TYPE_URL_ACTION_CANCEL_QUERY_REQ
+                         ActionCancelQueryRequest.from_protobuf(any.value).info
+                       else
+                         any.value
+                       end
+                     else
+                       ActionCancelQueryRequest.from_protobuf(body).info
+                     end
+
+        keys = [] of String
+        begin
+          fi = FlightInfo.from_proto(info_bytes)
+          fi.endpoints.each do |ep|
+            keys << ep.ticket.ticket.hexstring
+          end
+        rescue
+          # Allow raw ticket bytes fallback
+          keys << info_bytes.hexstring unless info_bytes.empty?
+        end
+
+        cancelled_any = false
+        tokens = [] of CancellationToken
+        @mutex.synchronize do
+          keys.each do |k|
+            if list = @active_queries[k]?
+              tokens.concat(list)
+            end
+          end
+        end
+
+        tokens.each do |tok|
+          tok.cancel("Cancelled via Flight SQL CancelQuery")
+          cancelled_any = true
+        end
+
+        ActionCancelQueryResult.new(cancelled_any ? CancelResult::Cancelled : CancelResult::NotCancellable)
+      end
+
+      private def execute_tracked_query(ticket_key : String, plan : LogicalPlan) : RecordBatchStream
+        token = CancellationToken.new
+        req_cancel = RequestContext.current.try(&.cancellation)
+        @mutex.synchronize do
+          (@active_queries[ticket_key] ||= [] of CancellationToken) << token
+        end
+
+        begin
+          inner = @session.execute_stream(plan, token)
+          TrackedQueryStream.new(inner, token, req_cancel, -> { unregister_active_query(ticket_key, token) })
+        rescue ex
+          unregister_active_query(ticket_key, token)
+          raise ex
+        end
+      end
+
+      private def unregister_active_query(ticket_key : String, token : CancellationToken) : Nil
+        @mutex.synchronize do
+          if list = @active_queries[ticket_key]?
+            list.reject!(&.same?(token))
+            @active_queries.delete(ticket_key) if list.empty?
+          end
         end
       end
 
@@ -826,16 +1071,25 @@ module Querious
         end
       end
 
-      private def flight_sql_do_get(any : ProtobufAny) : RecordBatchStream
+      private def flight_sql_do_get(any : ProtobufAny, ticket_key : String) : RecordBatchStream
         case any.type_url
         when TYPE_URL_TICKET_STATEMENT_QUERY
           tsq = TicketStatementQuery.from_protobuf(any.value)
           sql = String.new(tsq.statement_handle)
-          @session.execute_stream(@session.sql(sql))
+          execute_tracked_query(ticket_key, @session.sql(sql).build)
         when TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
           cmd = CommandPreparedStatementQuery.from_protobuf(any.value)
           entry = lookup_prepared!(cmd.prepared_statement_handle)
-          @session.execute_stream(entry.plan)
+          plan = entry.plan || begin
+            if pb = entry.bound_params
+              @session.sql(substitute_parameters(entry.sql, pb)).build
+            elsif entry.param_count > 0
+              raise Error.new("Prepared statement requires #{entry.param_count} bound parameter(s) before execution")
+            else
+              @session.sql(entry.sql).build
+            end
+          end
+          execute_tracked_query(ticket_key, plan)
         when TYPE_URL_COMMAND_GET_CATALOGS
           CommandGetCatalogs.from_protobuf(any.value)
           stream_get_catalogs
@@ -863,8 +1117,241 @@ module Querious
 
       private def lookup_prepared!(handle : Bytes) : PreparedEntry
         handle_str = String.new(handle)
+        evicted = [] of PreparedEntry
+        found : PreparedEntry? = nil
+
         @mutex.synchronize do
-          @prepared[handle_str]? || raise Error.new("Prepared statement handle not found or closed: #{handle_str.inspect}")
+          evicted.concat(evict_expired_locked)
+          if entry = @prepared.delete(handle_str)
+            # Re-insert at tail to update LRU recency
+            entry.last_accessed = Time.instant
+            @prepared[handle_str] = entry
+            found = entry
+          end
+        end
+
+        evicted.each(&.release)
+        found || raise Error.new("Prepared statement handle not found, expired, or closed: #{handle_str.inspect}")
+      end
+
+      private def evict_expired_locked : Array(PreparedEntry)
+        evicted = [] of PreparedEntry
+        now = Time.instant
+        expired_keys = [] of String
+        @prepared.each do |k, entry|
+          if (now - entry.last_accessed) >= @prepared_ttl
+            expired_keys << k
+          end
+        end
+        expired_keys.each do |k|
+          if e = @prepared.delete(k)
+            evicted << e
+          end
+        end
+        evicted
+      end
+
+      private def count_sql_placeholders(sql : String) : Int32
+        max_pos = 0
+        q_count = 0
+        in_single = false
+        in_double = false
+        i = 0
+        bytes = sql.to_slice
+        while i < bytes.size
+          b = bytes[i]
+          if in_single
+            if b == '\''.ord.to_u8
+              if i + 1 < bytes.size && bytes[i + 1] == '\''.ord.to_u8
+                i += 2
+                next
+              end
+              in_single = false
+            end
+            i += 1
+          elsif in_double
+            if b == '"'.ord.to_u8
+              if i + 1 < bytes.size && bytes[i + 1] == '"'.ord.to_u8
+                i += 2
+                next
+              end
+              in_double = false
+            end
+            i += 1
+          elsif b == '\''.ord.to_u8
+            in_single = true
+            i += 1
+          elsif b == '"'.ord.to_u8
+            in_double = true
+            i += 1
+          elsif b == '?'.ord.to_u8
+            q_count += 1
+            max_pos = q_count if q_count > max_pos
+            i += 1
+          elsif b == '$'.ord.to_u8 && i + 1 < bytes.size && bytes[i + 1] >= '1'.ord.to_u8 && bytes[i + 1] <= '9'.ord.to_u8
+            j = i + 1
+            num = 0
+            while j < bytes.size && bytes[j] >= '0'.ord.to_u8 && bytes[j] <= '9'.ord.to_u8
+              num = num * 10 + (bytes[j] - '0'.ord.to_u8).to_i32
+              j += 1
+            end
+            max_pos = num if num > max_pos
+            i = j
+          else
+            i += 1
+          end
+        end
+        max_pos
+      end
+
+      private def substitute_parameters(sql : String, batch : Columnar::RecordBatch) : String
+        raise Error.new("Parameter RecordBatch must have at least 1 row") if batch.row_count == 0
+        literals = Array(String).new(batch.column_count) do |col_idx|
+          format_sql_literal(batch[col_idx], 0)
+        end
+        substitute_placeholder_literals(sql, literals)
+      end
+
+      private def substitute_placeholder_literals(sql : String, literals : Array(String)) : String
+        String.build(sql.bytesize + 32) do |io|
+          q_idx = 0
+          in_single = false
+          in_double = false
+          i = 0
+          bytes = sql.to_slice
+          while i < bytes.size
+            b = bytes[i]
+            if in_single
+              io.write_byte(b)
+              if b == '\''.ord.to_u8
+                if i + 1 < bytes.size && bytes[i + 1] == '\''.ord.to_u8
+                  io.write_byte(bytes[i + 1])
+                  i += 2
+                  next
+                end
+                in_single = false
+              end
+              i += 1
+            elsif in_double
+              io.write_byte(b)
+              if b == '"'.ord.to_u8
+                if i + 1 < bytes.size && bytes[i + 1] == '"'.ord.to_u8
+                  io.write_byte(bytes[i + 1])
+                  i += 2
+                  next
+                end
+                in_double = false
+              end
+              i += 1
+            elsif b == '\''.ord.to_u8
+              in_single = true
+              io.write_byte(b)
+              i += 1
+            elsif b == '"'.ord.to_u8
+              in_double = true
+              io.write_byte(b)
+              i += 1
+            elsif b == '?'.ord.to_u8
+              if q_idx >= literals.size
+                raise Error.new("Missing bound parameter for placeholder ##{q_idx + 1}")
+              end
+              io << literals[q_idx]
+              q_idx += 1
+              i += 1
+            elsif b == '$'.ord.to_u8 && i + 1 < bytes.size && bytes[i + 1] >= '1'.ord.to_u8 && bytes[i + 1] <= '9'.ord.to_u8
+              j = i + 1
+              num = 0
+              while j < bytes.size && bytes[j] >= '0'.ord.to_u8 && bytes[j] <= '9'.ord.to_u8
+                num = num * 10 + (bytes[j] - '0'.ord.to_u8).to_i32
+                j += 1
+              end
+              if num < 1 || num > literals.size
+                raise Error.new("Missing bound parameter for placeholder $#{num}")
+              end
+              io << literals[num - 1]
+              i = j
+            else
+              io.write_byte(b)
+              i += 1
+            end
+          end
+        end
+      end
+
+      private def format_sql_literal(col : Columnar::ColumnArray, row : Int32) : String
+        return "NULL" if col.null?(row)
+        case col
+        when Columnar::BooleanArray
+          col[row] ? "TRUE" : "FALSE"
+        when Columnar::Int8Array   then col[row].not_nil!.to_s
+        when Columnar::Int16Array  then col[row].not_nil!.to_s
+        when Columnar::Int32Array  then col[row].not_nil!.to_s
+        when Columnar::Int64Array  then col[row].not_nil!.to_s
+        when Columnar::UInt8Array  then col[row].not_nil!.to_s
+        when Columnar::UInt16Array then col[row].not_nil!.to_s
+        when Columnar::UInt32Array then col[row].not_nil!.to_s
+        when Columnar::UInt64Array then col[row].not_nil!.to_s
+        when Columnar::Float32Array
+          v = col[row].not_nil!
+          raise Error.new("Cannot bind NaN/Infinity float parameter") unless v.finite?
+          v.to_s
+        when Columnar::Float64Array
+          v = col[row].not_nil!
+          raise Error.new("Cannot bind NaN/Infinity float parameter") unless v.finite?
+          v.to_s
+        when Columnar::Utf8ViewArray
+          s = col[row].not_nil!
+          "'#{s.gsub('\'', "''")}'"
+        else
+          raise UnsupportedError.new("Unsupported prepared statement parameter column type: #{col.data_type}")
+        end
+      end
+
+      private class TrackedQueryStream < RecordBatchStream
+        @inner : RecordBatchStream
+        @token : CancellationToken
+        @req_cancel : CancellationToken?
+        @on_done : Proc(Nil)
+        @done = Atomic(Bool).new(false)
+
+        def initialize(
+          @inner : RecordBatchStream,
+          @token : CancellationToken,
+          @req_cancel : CancellationToken?,
+          @on_done : Proc(Nil),
+        )
+        end
+
+        def schema : Columnar::Schema
+          @inner.schema
+        end
+
+        def next_message : StreamMessage
+          @token.check!
+          @req_cancel.try(&.check!)
+          msg = @inner.next_message
+          if @token.cancelled? || @req_cancel.try(&.cancelled?)
+            msg.release if msg.is_a?(Columnar::RecordBatch)
+            @token.check!
+            @req_cancel.try(&.check!)
+          end
+          if msg.is_a?(EndOfStream)
+            mark_done
+          end
+          msg
+        rescue ex
+          mark_done
+          raise ex
+        end
+
+        def close : Nil
+          mark_done
+          @inner.close
+        end
+
+        private def mark_done : Nil
+          return if @done.swap(true)
+          @on_done.call
         end
       end
 
@@ -1167,6 +1654,21 @@ module Querious
         )
         end
 
+        # Binds parameter values (row 0 of `batch`) to this prepared statement
+        # via `DoPut(CommandPreparedStatementQuery)`. Caller retains ownership of `batch`.
+        def set_parameters(
+          batch : Columnar::RecordBatch,
+          pool : Columnar::MemoryPool = @client.pool,
+        ) : Nil
+          cmd = CommandPreparedStatementQuery.new(@handle)
+          packed = ProtobufAny.pack(TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY, cmd.to_protobuf)
+          desc = FlightDescriptor.new(DescriptorType::Cmd, packed, [] of String)
+          src = Physical::MemorySourceExec.new(batch.schema, [batch])
+          stream = src.execute(0, TaskContext.new(RuntimeEnv.new(memory_pool: pool)))
+          @client.flight_client.do_put(desc, stream, pool)
+          nil
+        end
+
         def execute : {Columnar::Schema, Array(Columnar::RecordBatch)}
           cmd = CommandPreparedStatementQuery.new(@handle)
           packed = ProtobufAny.pack(TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY, cmd.to_protobuf)
@@ -1188,8 +1690,20 @@ module Querious
         host : String,
         port : Int32,
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        tls_context : OpenSSL::SSL::Context::Client? = nil,
+        auth_token : String? = nil,
+        headers : Hash(String, String) = {} of String => String,
       ) : FlightSqlClient
-        new(FlightClient.connect(host, port), pool)
+        new(
+          FlightClient.connect(
+            host,
+            port,
+            tls_context: tls_context,
+            auth_token: auth_token,
+            headers: headers
+          ),
+          pool
+        )
       end
 
       def initialize(
@@ -1204,6 +1718,29 @@ module Querious
         cmd = CommandStatementQuery.new(sql)
         packed = ProtobufAny.pack(TYPE_URL_COMMAND_STATEMENT_QUERY, cmd.to_protobuf)
         execute_flight_sql_command(packed)
+      end
+
+      # Plans and begins streaming an ad-hoc SQL query, returning `{FlightInfo, RecordBatchStream}`
+      # so the caller can pass `FlightInfo` to `#cancel_query` while streaming.
+      def execute_stream(sql : String) : {FlightInfo, RecordBatchStream}
+        cmd = CommandStatementQuery.new(sql)
+        packed = ProtobufAny.pack(TYPE_URL_COMMAND_STATEMENT_QUERY, cmd.to_protobuf)
+        desc = FlightDescriptor.new(DescriptorType::Cmd, packed, [] of String)
+        info = @flight_client.get_flight_info(desc)
+        raise Error.new("FlightInfo returned no endpoints") if info.endpoints.empty?
+        stream = @flight_client.do_get(info.endpoints[0].ticket, @pool)
+        {info, stream}
+      end
+
+      # Cancels a running Flight SQL query via `DoAction("CancelQuery")`.
+      def cancel_query(info : FlightInfo) : CancelResult
+        req = ActionCancelQueryRequest.new(info.to_proto)
+        packed = ProtobufAny.pack(TYPE_URL_ACTION_CANCEL_QUERY_REQ, req.to_protobuf)
+        results = @flight_client.do_action(Action.new(ACTION_CANCEL_QUERY, packed))
+        return CancelResult::NotCancellable if results.empty?
+
+        any = ProtobufAny.unpack(results[0].body)
+        ActionCancelQueryResult.from_protobuf(any.value).result
       end
 
       # Prepares a SQL statement on the server via `CreatePreparedStatement`.
