@@ -283,12 +283,15 @@ describe "Querious Arrow Flight SQL" do
             Querious::Flight::ProtobufAny.pack(Querious::Flight::TYPE_URL_COMMAND_GET_TABLES, cmd_with_schema.to_protobuf)
           )
           tinfo = client.flight_client.get_flight_info(desc)
+          # FlightInfo.schema MUST be standard Arrow IPC v5 encapsulated Schema (0xFFFFFFFF + aligned len + Flatbuffer)
+          IO::ByteFormat::LittleEndian.decode(UInt32, tinfo.schema_bytes[0, 4]).should eq(0xFFFFFFFF_u32)
           tschema = Querious::Flight::WireCodec.decode_schema(tinfo.schema_bytes)
           tschema.column_names.should eq(["catalog_name", "db_schema_name", "table_name", "table_type", "table_schema"])
           tbatches = client.flight_client.do_get(tinfo.endpoints[0].ticket, pool).collect_batches
           begin
             tbatches.size.should eq(1)
             raw_sch_bytes = tbatches[0]["table_schema"].as(Querious::Columnar::Utf8ViewArray).raw_bytes(0)
+            IO::ByteFormat::LittleEndian.decode(UInt32, raw_sch_bytes[0, 4]).should eq(0xFFFFFFFF_u32)
             decoded_tbl_schema = Querious::Flight::WireCodec.decode_schema(raw_sch_bytes)
             decoded_tbl_schema.column_names.should eq(["k", "v"])
           ensure

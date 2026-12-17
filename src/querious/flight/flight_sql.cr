@@ -858,7 +858,7 @@ module Querious
               end
 
               res = DoPutPreparedStatementResult.new(cmd.prepared_statement_handle)
-              return PutResult.new(ProtobufAny.pack(TYPE_URL_DO_PUT_PREPARED_STATEMENT_RESULT, res.to_protobuf))
+              return PutResult.new(res.to_protobuf)
             end
           end
         end
