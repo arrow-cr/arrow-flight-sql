@@ -290,7 +290,7 @@ describe "Querious Arrow Flight SQL" do
           tbatches = client.flight_client.do_get(tinfo.endpoints[0].ticket, pool).collect_batches
           begin
             tbatches.size.should eq(1)
-            raw_sch_bytes = tbatches[0]["table_schema"].as(Querious::Columnar::Utf8ViewArray).raw_bytes(0)
+            raw_sch_bytes = tbatches[0]["table_schema"].as(Querious::Columnar::BinaryViewArray).raw_bytes(0)
             IO::ByteFormat::LittleEndian.decode(UInt32, raw_sch_bytes[0, 4]).should eq(0xFFFFFFFF_u32)
             decoded_tbl_schema = Querious::Flight::WireCodec.decode_schema(raw_sch_bytes)
             decoded_tbl_schema.column_names.should eq(["k", "v"])
