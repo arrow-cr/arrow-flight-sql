@@ -674,6 +674,7 @@ module Querious
     #   `ClosePreparedStatement` lifecycle management.
     class FlightSqlService
       include FlightService
+      include FastInlineDoGetService
 
       DEFAULT_PREPARED_TTL            = 15.minutes
       DEFAULT_MAX_PREPARED_STATEMENTS = 1024
@@ -681,7 +682,10 @@ module Querious
       private class PreparedEntry
         getter sql : String
         property plan : LogicalPlan?
+        property phys_plan : ExecutionPlan?
         property schema : Columnar::Schema
+        property encoded_schema : Bytes
+        property encoded_schema_header : Bytes
         getter param_count : Int32
         property last_accessed : Time::Instant
         property bound_params : Columnar::RecordBatch?
@@ -689,11 +693,16 @@ module Querious
         def initialize(
           @sql : String,
           @plan : LogicalPlan?,
+          @phys_plan : ExecutionPlan?,
           @schema : Columnar::Schema,
           @param_count : Int32 = 0,
           @last_accessed : Time::Instant = Time.instant,
           @bound_params : Columnar::RecordBatch? = nil,
+          encoded_schema : Bytes? = nil,
+          encoded_schema_header : Bytes? = nil,
         )
+          @encoded_schema = encoded_schema || WireCodec.encode_schema(@schema)
+          @encoded_schema_header = encoded_schema_header || WireCodec.encode_flight_schema_header(@schema)
         end
 
         def bind(batch : Columnar::RecordBatch?) : Nil
@@ -702,6 +711,14 @@ module Querious
           end
           @bound_params = batch
           @last_accessed = Time.instant
+        end
+
+        def update_plan(new_plan : LogicalPlan, new_phys : ExecutionPlan) : Nil
+          @plan = new_plan
+          @phys_plan = new_phys
+          @schema = new_plan.schema
+          @encoded_schema = WireCodec.encode_schema(@schema)
+          @encoded_schema_header = WireCodec.encode_flight_schema_header(@schema)
         end
 
         def release : Nil
@@ -805,13 +822,13 @@ module Querious
       end
 
       def do_get(ticket : Ticket) : RecordBatchStream
-        ticket_key = ticket.ticket.hexstring
         if any = ProtobufAny.unpack?(ticket.ticket)
           if any.type_url.starts_with?(FLIGHT_SQL_TYPE_URL_PREFIX)
-            return flight_sql_do_get(any, ticket_key)
+            return flight_sql_do_get(any, ticket.ticket)
           end
         end
 
+        ticket_key = ticket.ticket.hexstring
         # Graceful fallback for regular Flight tickets
         raw = String.new(ticket.ticket)
         plan = if raw.starts_with?("sql:")
@@ -822,6 +839,24 @@ module Querious
                  @session.sql(raw)
                end
         execute_tracked_query(ticket_key, plan.build)
+      end
+
+      # Returns `true` when `ticket_proto` targets a cached, bounded prepared statement
+      # that can execute inline without spawning a new worker fiber.
+      def fast_inline_bounded_ticket?(ticket_proto : Bytes) : Bool
+        ticket = Ticket.from_proto(ticket_proto)
+        any = ProtobufAny.unpack?(ticket.ticket)
+        return false unless any && any.type_url == TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
+        cmd = CommandPreparedStatementQuery.from_protobuf(any.value)
+        handle_str = String.new(cmd.prepared_statement_handle)
+        @mutex.synchronize do
+          entry = @prepared[handle_str]?
+          next false unless entry
+          phys = entry.phys_plan
+          !phys.nil? && phys.boundedness.bounded?
+        end
+      rescue
+        false
       end
 
       def do_put(
@@ -847,10 +882,10 @@ module Querious
                 if pb = param_batch
                   effective_sql = substitute_parameters(entry.sql, pb)
                   new_plan = @session.sql(effective_sql).build
+                  new_phys = build_executable_physical_plan(new_plan)
                   @mutex.synchronize do
                     entry.bind(pb)
-                    entry.plan = new_plan
-                    entry.schema = new_plan.schema
+                    entry.update_plan(new_plan, new_phys)
                   end
                   param_batch = nil # ownership transferred to entry
                 end
@@ -886,12 +921,14 @@ module Querious
           param_count = count_sql_placeholders(req.query)
 
           plan : LogicalPlan? = nil
+          phys_plan : ExecutionPlan? = nil
           ds_schema : Columnar::Schema
           param_schema_bytes = Bytes.empty
 
           if param_count == 0
             p = @session.sql(req.query).build
             plan = p
+            phys_plan = build_executable_physical_plan(p)
             ds_schema = p.schema
           else
             # Build parameter schema ($1..$N) and try planning with NULL placeholders to infer dataset_schema
@@ -910,7 +947,7 @@ module Querious
 
           handle_str = "qps-#{@next_handle_id.add(1)}"
           handle_bytes = handle_str.to_slice.dup
-          entry = PreparedEntry.new(req.query, plan, ds_schema, param_count)
+          entry = PreparedEntry.new(req.query, plan, phys_plan, ds_schema, param_count)
 
           evicted = [] of PreparedEntry
           @mutex.synchronize do
@@ -930,7 +967,7 @@ module Querious
 
           res = ActionCreatePreparedStatementResult.new(
             prepared_statement_handle: handle_bytes,
-            dataset_schema: WireCodec.encode_schema(ds_schema),
+            dataset_schema: entry.encoded_schema,
             parameter_schema: param_schema_bytes
           )
           packed = ProtobufAny.pack(TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES, res.to_protobuf)
@@ -1011,6 +1048,53 @@ module Querious
         ActionCancelQueryResult.new(cancelled_any ? CancelResult::Cancelled : CancelResult::NotCancellable)
       end
 
+      private def build_executable_physical_plan(plan : LogicalPlan) : ExecutionPlan
+        phys = @session.create_physical_plan(plan)
+        if phys.output_partitions > 1
+          phys = Physical::CoalescePartitionsExec.new(phys)
+        end
+        phys
+      end
+
+      private def execute_tracked_physical(
+        ticket_key : String,
+        phys : ExecutionPlan,
+        cached_schema_header : Bytes? = nil,
+      ) : RecordBatchStream
+        token = CancellationToken.new
+        req_cancel = RequestContext.current.try(&.cancellation)
+        @mutex.synchronize do
+          (@active_queries[ticket_key] ||= [] of CancellationToken) << token
+        end
+
+        begin
+          cfg_snap = @session.config
+          env = @session.runtime_env
+          ctx = TaskContext.new(
+            env,
+            token,
+            max_groups: cfg_snap.max_groups,
+            query_timeout: cfg_snap.query_timeout,
+            disk_manager: env.disk_manager,
+            spill_memory_budget: cfg_snap.spill_memory_budget || env.spill_memory_budget,
+            scan_bytes_limit: cfg_snap.scan_bytes_limit,
+            memory_limit_bytes: cfg_snap.memory_limit_bytes,
+          )
+          inner = phys.execute(0, ctx)
+          TrackedQueryStream.new(
+            inner,
+            token,
+            req_cancel,
+            -> { unregister_active_query(ticket_key, token) },
+            cached_schema_header,
+            phys.boundedness.bounded?,
+          )
+        rescue ex
+          unregister_active_query(ticket_key, token)
+          raise ex
+        end
+      end
+
       private def execute_tracked_query(ticket_key : String, plan : LogicalPlan) : RecordBatchStream
         token = CancellationToken.new
         req_cancel = RequestContext.current.try(&.cancellation)
@@ -1048,8 +1132,7 @@ module Querious
         when TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
           cmd = CommandPreparedStatementQuery.from_protobuf(any.value)
           entry = lookup_prepared!(cmd.prepared_statement_handle)
-          schema_bytes = WireCodec.encode_schema(entry.schema)
-          make_flight_info(schema_bytes, descriptor, descriptor.cmd)
+          make_flight_info(entry.encoded_schema, descriptor, descriptor.cmd)
         when TYPE_URL_COMMAND_GET_CATALOGS
           CommandGetCatalogs.from_protobuf(any.value)
           schema_bytes = WireCodec.encode_schema(FlightSqlSchemas.get_catalogs)
@@ -1075,15 +1158,36 @@ module Querious
         end
       end
 
-      private def flight_sql_do_get(any : ProtobufAny, ticket_key : String) : RecordBatchStream
+      private def flight_sql_do_get(any : ProtobufAny, raw_ticket : Bytes) : RecordBatchStream
         case any.type_url
         when TYPE_URL_TICKET_STATEMENT_QUERY
           tsq = TicketStatementQuery.from_protobuf(any.value)
           sql = String.new(tsq.statement_handle)
-          execute_tracked_query(ticket_key, @session.sql(sql).build)
+          execute_tracked_query(raw_ticket.hexstring, @session.sql(sql).build)
         when TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
           cmd = CommandPreparedStatementQuery.from_protobuf(any.value)
           entry = lookup_prepared!(cmd.prepared_statement_handle)
+          if phys = entry.phys_plan
+            if phys.boundedness.bounded?
+              # Fast path for bounded prepared statement: execute directly without
+              # hexstring/active-query-hash overhead while still honoring cancellation.
+              cfg_snap = @session.config
+              env = @session.runtime_env
+              token = RequestContext.current.try(&.cancellation) || CancellationToken.new
+              ctx = TaskContext.new(
+                env,
+                token,
+                max_groups: cfg_snap.max_groups,
+                query_timeout: cfg_snap.query_timeout,
+                disk_manager: env.disk_manager,
+                spill_memory_budget: cfg_snap.spill_memory_budget || env.spill_memory_budget,
+                scan_bytes_limit: cfg_snap.scan_bytes_limit,
+                memory_limit_bytes: cfg_snap.memory_limit_bytes,
+              )
+              return BoundedPreparedStream.new(phys.execute(0, ctx), entry.encoded_schema_header)
+            end
+            return execute_tracked_physical(raw_ticket.hexstring, phys, entry.encoded_schema_header)
+          end
           plan = entry.plan || begin
             if pb = entry.bound_params
               @session.sql(substitute_parameters(entry.sql, pb)).build
@@ -1093,7 +1197,7 @@ module Querious
               @session.sql(entry.sql).build
             end
           end
-          execute_tracked_query(ticket_key, plan)
+          execute_tracked_query(raw_ticket.hexstring, plan)
         when TYPE_URL_COMMAND_GET_CATALOGS
           CommandGetCatalogs.from_protobuf(any.value)
           stream_get_catalogs
@@ -1121,30 +1225,44 @@ module Querious
 
       private def lookup_prepared!(handle : Bytes) : PreparedEntry
         handle_str = String.new(handle)
-        evicted = [] of PreparedEntry
+        evicted : Array(PreparedEntry)? = nil
         found : PreparedEntry? = nil
+        now = Time.instant
 
         @mutex.synchronize do
-          evicted.concat(evict_expired_locked)
-          if entry = @prepared.delete(handle_str)
+          # Fast O(1) check: `@prepared` is LRU-ordered so the oldest entry is first.
+          if (oldest = @prepared.first_value?) && (now - oldest.last_accessed) >= @prepared_ttl
+            evicted = evict_expired_locked(now)
+          end
+          if @prepared.size == 1
+            if entry = @prepared[handle_str]?
+              entry.last_accessed = now
+              found = entry
+            end
+          elsif entry = @prepared.delete(handle_str)
             # Re-insert at tail to update LRU recency
-            entry.last_accessed = Time.instant
+            entry.last_accessed = now
             @prepared[handle_str] = entry
             found = entry
           end
         end
 
-        evicted.each(&.release)
+        evicted.try(&.each(&.release))
         found || raise Error.new("Prepared statement handle not found, expired, or closed: #{handle_str.inspect}")
       end
 
-      private def evict_expired_locked : Array(PreparedEntry)
+      private def evict_expired_locked(now : Time::Instant = Time.instant) : Array(PreparedEntry)
         evicted = [] of PreparedEntry
-        now = Time.instant
+        return evicted if @prepared.empty?
+        if (oldest = @prepared.first_value?) && (now - oldest.last_accessed) < @prepared_ttl
+          return evicted
+        end
         expired_keys = [] of String
         @prepared.each do |k, entry|
           if (now - entry.last_accessed) >= @prepared_ttl
             expired_keys << k
+          else
+            break
           end
         end
         expired_keys.each do |k|
@@ -1311,11 +1429,47 @@ module Querious
         end
       end
 
+      # Zero-overhead wrapper for bounded prepared statement execution carrying
+      # the cached Arrow IPC schema Flatbuffer header.
+      private class BoundedPreparedStream < RecordBatchStream
+        include CachedFlightSchemaStream
+
+        @inner : RecordBatchStream
+        @cached_schema_header : Bytes
+
+        def initialize(@inner : RecordBatchStream, @cached_schema_header : Bytes)
+        end
+
+        def schema : Columnar::Schema
+          @inner.schema
+        end
+
+        def cached_flight_schema_header : Bytes?
+          @cached_schema_header
+        end
+
+        def bounded_flight_stream? : Bool
+          true
+        end
+
+        def next_message : StreamMessage
+          @inner.next_message
+        end
+
+        def close : Nil
+          @inner.close
+        end
+      end
+
       private class TrackedQueryStream < RecordBatchStream
+        include CachedFlightSchemaStream
+
         @inner : RecordBatchStream
         @token : CancellationToken
         @req_cancel : CancellationToken?
         @on_done : Proc(Nil)
+        @cached_schema_header : Bytes?
+        @bounded : Bool
         @done = Atomic(Bool).new(false)
 
         def initialize(
@@ -1323,7 +1477,17 @@ module Querious
           @token : CancellationToken,
           @req_cancel : CancellationToken?,
           @on_done : Proc(Nil),
+          @cached_schema_header : Bytes? = nil,
+          @bounded : Bool = false,
         )
+        end
+
+        def cached_flight_schema_header : Bytes?
+          @cached_schema_header
+        end
+
+        def bounded_flight_stream? : Bool
+          @bounded
         end
 
         def schema : Columnar::Schema
@@ -1659,13 +1823,20 @@ module Querious
         getter parameter_schema : Columnar::Schema?
 
         @client : FlightSqlClient
+        @packed_cmd : Bytes
+        @descriptor : FlightDescriptor
+        @cached_schema_bytes : Bytes?
 
         def initialize(
           @client : FlightSqlClient,
           @handle : Bytes,
           @dataset_schema : Columnar::Schema,
           @parameter_schema : Columnar::Schema? = nil,
+          @cached_schema_bytes : Bytes? = nil,
         )
+          cmd = CommandPreparedStatementQuery.new(@handle)
+          @packed_cmd = ProtobufAny.pack(TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY, cmd.to_protobuf)
+          @descriptor = FlightDescriptor.new(DescriptorType::Cmd, @packed_cmd, [] of String)
         end
 
         # Binds parameter values (row 0 of `batch`) to this prepared statement
@@ -1674,19 +1845,15 @@ module Querious
           batch : Columnar::RecordBatch,
           pool : Columnar::MemoryPool = @client.pool,
         ) : Nil
-          cmd = CommandPreparedStatementQuery.new(@handle)
-          packed = ProtobufAny.pack(TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY, cmd.to_protobuf)
-          desc = FlightDescriptor.new(DescriptorType::Cmd, packed, [] of String)
           src = Physical::MemorySourceExec.new(batch.schema, [batch])
           stream = src.execute(0, TaskContext.new(RuntimeEnv.new(memory_pool: pool)))
-          @client.flight_client.do_put(desc, stream, pool)
+          @client.flight_client.do_put(@descriptor, stream, pool)
+          @cached_schema_bytes = nil
           nil
         end
 
         def execute : {Columnar::Schema, Array(Columnar::RecordBatch)}
-          cmd = CommandPreparedStatementQuery.new(@handle)
-          packed = ProtobufAny.pack(TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY, cmd.to_protobuf)
-          @client.execute_flight_sql_command(packed)
+          @client.execute_flight_sql_descriptor(@descriptor, @cached_schema_bytes, @dataset_schema)
         end
 
         def close : Nil
@@ -1772,7 +1939,7 @@ module Querious
         res = ActionCreatePreparedStatementResult.from_protobuf(any.value)
         ds_schema = WireCodec.decode_schema(res.dataset_schema)
         param_schema = res.parameter_schema.empty? ? nil : WireCodec.decode_schema(res.parameter_schema)
-        PreparedStatement.new(self, res.prepared_statement_handle, ds_schema, param_schema)
+        PreparedStatement.new(self, res.prepared_statement_handle, ds_schema, param_schema, res.dataset_schema)
       end
 
       # Lists available catalogs via `CommandGetCatalogs`.
@@ -1896,12 +2063,24 @@ module Querious
       # Internal helper shared by ad-hoc queries, prepared statements, and metadata RPCs.
       protected def execute_flight_sql_command(packed_any : Bytes) : {Columnar::Schema, Array(Columnar::RecordBatch)}
         desc = FlightDescriptor.new(DescriptorType::Cmd, packed_any, [] of String)
+        execute_flight_sql_descriptor(desc, nil, nil)
+      end
+
+      protected def execute_flight_sql_descriptor(
+        desc : FlightDescriptor,
+        cached_schema_bytes : Bytes?,
+        cached_schema : Columnar::Schema?,
+      ) : {Columnar::Schema, Array(Columnar::RecordBatch)}
         info = @flight_client.get_flight_info(desc)
-        schema = WireCodec.decode_schema(info.schema_bytes)
+        schema = if cached_schema_bytes && cached_schema && info.schema_bytes == cached_schema_bytes
+                   cached_schema
+                 else
+                   WireCodec.decode_schema(info.schema_bytes)
+                 end
         batches = [] of Columnar::RecordBatch
         begin
           info.endpoints.each do |ep|
-            stream = @flight_client.do_get(ep.ticket, @pool)
+            stream = @flight_client.do_get(ep.ticket, @pool, known_schema: schema)
             stream.each_batch { |b| batches << b }
           end
           {schema, batches}
