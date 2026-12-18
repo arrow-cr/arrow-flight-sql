@@ -704,7 +704,7 @@ module Querious
 
       DEFAULT_PREPARED_TTL            = 15.minutes
       DEFAULT_MAX_PREPARED_STATEMENTS = 1024
-      private PREPARED_TYPE_URL_BYTES = TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY.to_slice
+      private PREPARED_TYPE_URL_BYTES         = TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY.to_slice
 
       private class PreparedEntry
         getter handle_id : Int64
@@ -2241,10 +2241,10 @@ module Querious
                    WireCodec.decode_schema(info.schema_bytes)
                  end
         reusable_ticket : Ticket? = if info.endpoints.size == 1 && info.endpoints[0].ticket.ticket == packed_cmd
-                                      info.endpoints[0].ticket
-                                    else
-                                      nil
-                                    end
+          info.endpoints[0].ticket
+        else
+          nil
+        end
         batches = [] of Columnar::RecordBatch
         begin
           info.endpoints.each do |ep|
