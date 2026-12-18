@@ -516,6 +516,32 @@ describe "Querious Arrow Flight SQL" do
 
           # Cancelling an already-finished query returns NotCancellable
           client.cancel_query(info).should eq(Querious::Flight::CancelResult::NotCancellable)
+
+          # Standard Arrow Flight CancelFlightInfo action (raw protobuf request/response)
+          cfi_req = Querious::Flight::ActionCancelQueryRequest.new(info.to_proto).to_protobuf
+          cfi_results = client.flight_client.do_action(
+            Querious::Flight::Action.new(Querious::Flight::ACTION_CANCEL_FLIGHT_INFO, cfi_req)
+          )
+          cfi_results.size.should eq(1)
+          cfi_res = Querious::Flight::ActionCancelQueryResult.from_protobuf(cfi_results[0].body)
+          cfi_res.result.should eq(Querious::Flight::CancelResult::NotCancellable)
+
+          # GetTables(include_schema: true) MUST expose table_schema as Binary (binary_view -> Arrow Binary)
+          cmd_gt = Querious::Flight::CommandGetTables.new(include_schema: true)
+          gt_desc = Querious::Flight::FlightDescriptor.new(
+            Querious::Flight::DescriptorType::Cmd,
+            Querious::Flight::ProtobufAny.pack(Querious::Flight::TYPE_URL_COMMAND_GET_TABLES, cmd_gt.to_protobuf)
+          )
+          gt_info = client.flight_client.get_flight_info(gt_desc)
+          gt_schema = Querious::Flight::WireCodec.decode_schema(gt_info.schema_bytes)
+          gt_schema[4].data_type.should eq(Querious::Columnar::DataType.binary_view)
+          gt_batches = client.flight_client.do_get(gt_info.endpoints[0].ticket, pool).collect_batches
+          begin
+            gt_batches.should_not be_empty
+            gt_batches[0]["table_schema"].data_type.should eq(Querious::Columnar::DataType.binary_view)
+          ensure
+            gt_batches.each(&.release)
+          end
         ensure
           ch.close rescue nil
           client.close

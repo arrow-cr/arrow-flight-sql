@@ -26,6 +26,7 @@ module Querious
     ACTION_CREATE_PREPARED_STATEMENT = "CreatePreparedStatement"
     ACTION_CLOSE_PREPARED_STATEMENT  = "ClosePreparedStatement"
     ACTION_CANCEL_QUERY              = "CancelQuery"
+    ACTION_CANCEL_FLIGHT_INFO        = "CancelFlightInfo"
 
     # Official `arrow.flight.protocol.sql.SqlInfo` enum IDs.
     module SqlInfo
@@ -636,7 +637,7 @@ module Querious
           Columnar::Field.new("table_type", Columnar::DataType.utf8_view, nullable: false),
         ]
         if include_schema
-          fields << Columnar::Field.new("table_schema", Columnar::DataType.utf8_view, nullable: false)
+          fields << Columnar::Field.new("table_schema", Columnar::DataType.binary_view, nullable: false)
         end
         Columnar::Schema.new(fields)
       end
@@ -945,9 +946,12 @@ module Querious
           removed.try(&.release)
           [] of ActionResult
         when ACTION_CANCEL_QUERY
-          cancel_res = handle_cancel_query(action.body)
+          cancel_res = handle_cancel_query(action.body, wrapped_any: true)
           packed = ProtobufAny.pack(TYPE_URL_ACTION_CANCEL_QUERY_RES, cancel_res.to_protobuf)
           [ActionResult.new(packed)]
+        when ACTION_CANCEL_FLIGHT_INFO
+          cancel_res = handle_cancel_query(action.body, wrapped_any: false)
+          [ActionResult.new(cancel_res.to_protobuf)]
         when "health"
           [ActionResult.new("ok".to_slice)]
         else
@@ -967,8 +971,8 @@ module Querious
         entries.each(&.release)
       end
 
-      private def handle_cancel_query(body : Bytes) : ActionCancelQueryResult
-        info_bytes = if any = ProtobufAny.unpack?(body)
+      private def handle_cancel_query(body : Bytes, wrapped_any : Bool = true) : ActionCancelQueryResult
+        info_bytes = if wrapped_any && (any = ProtobufAny.unpack?(body))
                        if any.type_url == TYPE_URL_ACTION_CANCEL_QUERY_REQ
                          ActionCancelQueryRequest.from_protobuf(any.value).info
                        else
@@ -1471,7 +1475,17 @@ module Querious
             builder = Columnar::Utf8ViewArrayBuilder.new(schema_bytes_vals.size, pool: pool)
             begin
               schema_bytes_vals.each { |sb| builder.append_bytes(sb) }
-              cols << builder.finish
+              finished = builder.finish
+              begin
+                cols << SchemaEvolution::BinaryViewNullArray.new(
+                  finished.views.retain,
+                  finished.data_buffers.map(&.retain),
+                  finished.length,
+                  finished.validity.try(&.retain),
+                )
+              ensure
+                finished.release
+              end
             rescue ex
               builder.release
               raise ex
