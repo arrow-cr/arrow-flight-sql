@@ -2235,11 +2235,13 @@ module Querious
         cached_schema : Columnar::Schema?,
       ) : {Columnar::Schema, Array(Columnar::RecordBatch), Ticket?}
         info = @flight_client.get_flight_info(desc)
-        schema = if cached_schema_bytes && cached_schema && info.schema_bytes == cached_schema_bytes
-                   cached_schema
-                 else
-                   WireCodec.decode_schema(info.schema_bytes)
-                 end
+        schema : Columnar::Schema? = if cached_schema_bytes && cached_schema && info.schema_bytes == cached_schema_bytes
+          cached_schema
+        elsif !info.schema_bytes.empty?
+          WireCodec.decode_schema(info.schema_bytes)
+        else
+          nil
+        end
         reusable_ticket : Ticket? = if info.endpoints.size == 1 && info.endpoints[0].ticket.ticket == packed_cmd
           info.endpoints[0].ticket
         else
@@ -2249,9 +2251,10 @@ module Querious
         begin
           info.endpoints.each do |ep|
             stream = @flight_client.do_get(ep.ticket, @pool, known_schema: schema)
+            schema ||= stream.schema
             stream.each_batch { |b| batches << b }
           end
-          {schema, batches, reusable_ticket}
+          {schema || Columnar::Schema.new([] of Columnar::Field), batches, reusable_ticket}
         rescue ex
           batches.each(&.release)
           raise ex
@@ -2264,18 +2267,21 @@ module Querious
         cached_schema : Columnar::Schema?,
       ) : {Columnar::Schema, Array(Columnar::RecordBatch)}
         info = @flight_client.get_flight_info(desc)
-        schema = if cached_schema_bytes && cached_schema && info.schema_bytes == cached_schema_bytes
-                   cached_schema
-                 else
-                   WireCodec.decode_schema(info.schema_bytes)
-                 end
+        schema : Columnar::Schema? = if cached_schema_bytes && cached_schema && info.schema_bytes == cached_schema_bytes
+          cached_schema
+        elsif !info.schema_bytes.empty?
+          WireCodec.decode_schema(info.schema_bytes)
+        else
+          nil
+        end
         batches = [] of Columnar::RecordBatch
         begin
           info.endpoints.each do |ep|
             stream = @flight_client.do_get(ep.ticket, @pool, known_schema: schema)
+            schema ||= stream.schema
             stream.each_batch { |b| batches << b }
           end
-          {schema, batches}
+          {schema || Columnar::Schema.new([] of Columnar::Field), batches}
         rescue ex
           batches.each(&.release)
           raise ex
