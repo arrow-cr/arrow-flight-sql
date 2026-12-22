@@ -1,16 +1,17 @@
-name: querious-flight-sql
+name: arrow-flight-sql
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Apache Arrow Flight SQL protocol layer (prepared statements, catalog/schema/table metadata RPCs) for Querious.
+  Pure-Crystal Apache Arrow Flight SQL protocol messages, abstract server
+  service mixin, and streaming client (`Arrow::FlightSql`).
+
+dependencies:
+  arrow-flight:
+    github: arrow-cr/arrow-flight
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-flight:
-    github: querious-cr/flight
-    branch: main
