@@ -52,26 +52,29 @@ module Arrow
     # `google.protobuf.Any` Envelope (field 1: type_url, field 2: value)
     # ------------------------------------------------------------------
     struct ProtobufAny
+      ANY_PREFIX_BYTES = "type.googleapis.com/".to_slice
+
       getter type_url : String
       getter value : Bytes
 
       def initialize(@type_url : String, @value : Bytes = Bytes.empty)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @type_url)
         w.write_bytes_field(2, @value)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : ProtobufAny
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ProtobufAny
         type_url = ""
         value = Bytes.empty
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
-          when 1 then type_url = r.read_string
+          when 1 then type_url = intern_type_url(r.read_slice)
           when 2 then value = r.read_bytes
           else        r.skip(wt)
           end
@@ -79,9 +82,25 @@ module Arrow
         new(type_url, value)
       end
 
+      def self.from_protobuf(bytes : Bytes) : ProtobufAny
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
+
       # Packs a serialized Protobuf message into a `google.protobuf.Any` wire envelope.
       def self.pack(type_url : String, msg_bytes : Bytes) : Bytes
-        new(type_url, msg_bytes).to_protobuf
+        Arrow::Flight::Protobuf.encode_fast do |w|
+          w.write_string_field(1, type_url)
+          w.write_bytes_field(2, msg_bytes)
+        end
+      end
+
+      # Packs a Protobuf message directly into a `google.protobuf.Any` wire envelope
+      # using a single stack-buffered pass with zero intermediate message `Bytes` allocation.
+      def self.pack_message(type_url : String, & : Arrow::Flight::Protobuf::FastWriterRef ->) : Bytes
+        Arrow::Flight::Protobuf.encode_fast do |w|
+          w.write_string_field(1, type_url)
+          w.write_message_if_nonempty(2) { yield w }
+        end
       end
 
       # Unpacks a serialized `google.protobuf.Any` wire envelope.
@@ -91,31 +110,49 @@ module Arrow
         any
       end
 
-      # Attempts to unpack a `google.protobuf.Any` envelope, returning `nil` if
-      # `bytes` is not a valid `Any` message (e.g., raw SQL or legacy Flight tickets).
-      def self.unpack?(bytes : Bytes) : ProtobufAny?
+      # Zero-allocation slice unpacker for a `google.protobuf.Any` envelope.
+      # Returns `{type_url_string_interned, value_slice}` aliasing `bytes`, or `nil`
+      # if `bytes` is not a valid `type.googleapis.com/` `Any` envelope.
+      def self.unpack_slices?(bytes : Bytes) : {String, Bytes}?
         return nil if bytes.empty?
-        type_url = ""
+        url_slice = Bytes.empty
         value = Bytes.empty
         saw_type_url = false
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
+        r = Arrow::Flight::Protobuf::SliceReader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1
             return nil unless wt == Arrow::Flight::Protobuf::WIRE_LEN
-            type_url = r.read_string
+            url_slice = r.read_slice
             saw_type_url = true
           when 2
             return nil unless wt == Arrow::Flight::Protobuf::WIRE_LEN
-            value = r.read_bytes
+            value = r.read_slice
           else
             return nil
           end
         end
-        return nil unless saw_type_url && type_url.starts_with?("type.googleapis.com/")
-        new(type_url, value)
+        return nil unless saw_type_url && url_slice.size >= ANY_PREFIX_BYTES.size
+        return nil unless url_slice[0, ANY_PREFIX_BYTES.size] == ANY_PREFIX_BYTES
+        {intern_type_url(url_slice), value}
       rescue
         nil
+      end
+
+      # Attempts to unpack a `google.protobuf.Any` envelope, returning `nil` if
+      # `bytes` is not a valid `Any` message (e.g., raw SQL or legacy Flight tickets).
+      def self.unpack?(bytes : Bytes) : ProtobufAny?
+        res = unpack_slices?(bytes)
+        return nil unless res
+        type_url, val_slice = res
+        owned_val = if val_slice.empty?
+                      Bytes.empty
+                    else
+                      buf = Bytes.new(val_slice.size)
+                      Intrinsics.memcpy(buf.to_unsafe.as(Void*), val_slice.to_unsafe.as(Void*), val_slice.size.to_u64, false)
+                      buf
+                    end
+        new(type_url, owned_val)
       end
 
       # Fast zero-allocation check matching a `google.protobuf.Any` envelope whose
@@ -124,17 +161,17 @@ module Arrow
         return nil if bytes.empty?
         matched = false
         value = Bytes.empty
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
+        r = Arrow::Flight::Protobuf::SliceReader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1
             return nil unless wt == Arrow::Flight::Protobuf::WIRE_LEN
-            url_bytes = r.read_bytes
+            url_bytes = r.read_slice
             return nil unless url_bytes == expected_type_url
             matched = true
           when 2
             return nil unless wt == Arrow::Flight::Protobuf::WIRE_LEN
-            value = r.read_bytes
+            value = r.read_slice
           else
             return nil
           end
@@ -146,6 +183,42 @@ module Arrow
 
       def unpack : {String, Bytes}
         {@type_url, @value}
+      end
+
+      # Interns known Apache Arrow Flight SQL `type_url` constants to avoid allocating
+      # a fresh `String` on every `Any` unpack.
+      protected def self.intern_type_url(slice : Bytes) : String
+        return "" if slice.empty?
+        case slice.size
+        when TYPE_URL_COMMAND_GET_TABLES.bytesize
+          return TYPE_URL_COMMAND_GET_TABLES if slice == TYPE_URL_COMMAND_GET_TABLES.to_slice
+        when TYPE_URL_COMMAND_GET_SQL_INFO.bytesize
+          return TYPE_URL_COMMAND_GET_SQL_INFO if slice == TYPE_URL_COMMAND_GET_SQL_INFO.to_slice
+        when TYPE_URL_COMMAND_GET_CATALOGS.bytesize
+          return TYPE_URL_COMMAND_GET_CATALOGS if slice == TYPE_URL_COMMAND_GET_CATALOGS.to_slice
+        when TYPE_URL_COMMAND_GET_DB_SCHEMAS.bytesize
+          return TYPE_URL_COMMAND_GET_DB_SCHEMAS if slice == TYPE_URL_COMMAND_GET_DB_SCHEMAS.to_slice
+        when TYPE_URL_COMMAND_GET_TABLE_TYPES.bytesize
+          return TYPE_URL_COMMAND_GET_TABLE_TYPES if slice == TYPE_URL_COMMAND_GET_TABLE_TYPES.to_slice
+          return TYPE_URL_TICKET_STATEMENT_QUERY if slice == TYPE_URL_TICKET_STATEMENT_QUERY.to_slice
+        when TYPE_URL_COMMAND_STATEMENT_QUERY.bytesize
+          return TYPE_URL_COMMAND_STATEMENT_QUERY if slice == TYPE_URL_COMMAND_STATEMENT_QUERY.to_slice
+        when TYPE_URL_ACTION_CANCEL_QUERY_REQ.bytesize
+          return TYPE_URL_ACTION_CANCEL_QUERY_REQ if slice == TYPE_URL_ACTION_CANCEL_QUERY_REQ.to_slice
+        when TYPE_URL_ACTION_CANCEL_QUERY_RES.bytesize
+          return TYPE_URL_ACTION_CANCEL_QUERY_RES if slice == TYPE_URL_ACTION_CANCEL_QUERY_RES.to_slice
+        when TYPE_URL_DO_PUT_PREPARED_STATEMENT_RESULT.bytesize
+          return TYPE_URL_DO_PUT_PREPARED_STATEMENT_RESULT if slice == TYPE_URL_DO_PUT_PREPARED_STATEMENT_RESULT.to_slice
+        when TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY.bytesize
+          return TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY if slice == TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY.to_slice
+          return TYPE_URL_COMMAND_STATEMENT_SUBSTRAIT_PLAN if slice == TYPE_URL_COMMAND_STATEMENT_SUBSTRAIT_PLAN.to_slice
+        when TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ.bytesize
+          return TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ if slice == TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ.to_slice
+          return TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES if slice == TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES.to_slice
+        when TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ.bytesize
+          return TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ if slice == TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ.to_slice
+        end
+        String.new(slice)
       end
     end
 
@@ -160,19 +233,20 @@ module Arrow
       def initialize(@query : String, @transaction_id : Bytes? = nil)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @query)
         if tid = @transaction_id
           w.write_message_field(2, tid)
         end
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandStatementQuery
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandStatementQuery
         query = ""
         tid : Bytes? = nil
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then query = r.read_string
@@ -181,6 +255,10 @@ module Arrow
           end
         end
         new(query, tid)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : CommandStatementQuery
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -191,17 +269,18 @@ module Arrow
       def initialize(@plan : Bytes = Bytes.empty, @version : String = "")
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @plan)
         w.write_string_field(2, @version)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : SubstraitPlan
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : SubstraitPlan
         plan = Bytes.empty
         version = ""
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then plan = r.read_bytes
@@ -210,6 +289,10 @@ module Arrow
           end
         end
         new(plan, version)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : SubstraitPlan
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -220,29 +303,34 @@ module Arrow
       def initialize(@plan : SubstraitPlan? = nil, @transaction_id : Bytes? = nil)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         if p = @plan
-          w.write_message_field(1, p.to_protobuf)
+          w.write_message(1) { p.encode_to(w) }
         end
         if tid = @transaction_id
           w.write_message_field(2, tid)
         end
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandStatementSubstraitPlan
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandStatementSubstraitPlan
         plan : SubstraitPlan? = nil
         tid : Bytes? = nil
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
-          when 1 then plan = SubstraitPlan.from_protobuf(r.read_bytes)
+          when 1 then plan = SubstraitPlan.from_reader(r.read_sub_reader)
           when 2 then tid = r.read_bytes
           else        r.skip(wt)
           end
         end
         new(plan, tid)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : CommandStatementSubstraitPlan
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -252,19 +340,24 @@ module Arrow
       def initialize(@statement_handle : Bytes)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @statement_handle)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : TicketStatementQuery
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : TicketStatementQuery
         handle = Bytes.empty
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : TicketStatementQuery
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -274,19 +367,24 @@ module Arrow
       def initialize(@prepared_statement_handle : Bytes)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @prepared_statement_handle)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandPreparedStatementQuery
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandPreparedStatementQuery
         handle = Bytes.empty
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : CommandPreparedStatementQuery
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -297,19 +395,20 @@ module Arrow
       def initialize(@query : String, @transaction_id : Bytes? = nil)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @query)
         if tid = @transaction_id
           w.write_message_field(2, tid)
         end
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : ActionCreatePreparedStatementRequest
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionCreatePreparedStatementRequest
         query = ""
         tid : Bytes? = nil
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then query = r.read_string
@@ -318,6 +417,10 @@ module Arrow
           end
         end
         new(query, tid)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : ActionCreatePreparedStatementRequest
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -333,19 +436,20 @@ module Arrow
       )
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @prepared_statement_handle)
         w.write_bytes_field(2, @dataset_schema)
         w.write_bytes_field(3, @parameter_schema)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : ActionCreatePreparedStatementResult
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionCreatePreparedStatementResult
         handle = Bytes.empty
         ds = Bytes.empty
         ps = Bytes.empty
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then handle = r.read_bytes
@@ -356,6 +460,10 @@ module Arrow
         end
         new(handle, ds, ps)
       end
+
+      def self.from_protobuf(bytes : Bytes) : ActionCreatePreparedStatementResult
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
     end
 
     struct ActionClosePreparedStatementRequest
@@ -364,19 +472,24 @@ module Arrow
       def initialize(@prepared_statement_handle : Bytes)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @prepared_statement_handle)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : ActionClosePreparedStatementRequest
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionClosePreparedStatementRequest
         handle = Bytes.empty
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : ActionClosePreparedStatementRequest
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -386,21 +499,26 @@ module Arrow
       def initialize(@prepared_statement_handle : Bytes? = nil)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         if h = @prepared_statement_handle
           w.write_message_field(1, h)
         end
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : DoPutPreparedStatementResult
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : DoPutPreparedStatementResult
         handle : Bytes? = nil
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : DoPutPreparedStatementResult
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -418,19 +536,24 @@ module Arrow
       def initialize(@info : Bytes)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @info)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : ActionCancelQueryRequest
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionCancelQueryRequest
         info = Bytes.empty
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (info = r.read_bytes) : r.skip(wt)
         end
         new(info)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : ActionCancelQueryRequest
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -440,32 +563,43 @@ module Arrow
       def initialize(@result : CancelResult = CancelResult::Unspecified)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         w.write_varint_field(1, @result.value) if @result.value != 0
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : ActionCancelQueryResult
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionCancelQueryResult
         code = 0_i32
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (code = r.read_varint.to_i32) : r.skip(wt)
         end
         res = CancelResult.from_value?(code) || CancelResult::Unspecified
         new(res)
       end
+
+      def self.from_protobuf(bytes : Bytes) : ActionCancelQueryResult
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
     end
 
     struct CommandGetCatalogs
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
+      end
+
       def to_protobuf : Bytes
         Bytes.empty
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandGetCatalogs
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandGetCatalogs
         r.each_field { |_fn, wt| r.skip(wt) }
         new
+      end
+
+      def self.from_protobuf(bytes : Bytes) : CommandGetCatalogs
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -476,21 +610,22 @@ module Arrow
       def initialize(@catalog : String? = nil, @db_schema_filter_pattern : String? = nil)
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         if c = @catalog
-          w.write_message_field(1, c.to_slice)
+          w.write_string_field(1, c, emit_empty: true)
         end
         if p = @db_schema_filter_pattern
-          w.write_message_field(2, p.to_slice)
+          w.write_string_field(2, p, emit_empty: true)
         end
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandGetDbSchemas
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandGetDbSchemas
         catalog : String? = nil
         pattern : String? = nil
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then catalog = r.read_string
@@ -499,6 +634,10 @@ module Arrow
           end
         end
         new(catalog, pattern)
+      end
+
+      def self.from_protobuf(bytes : Bytes) : CommandGetDbSchemas
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -522,54 +661,65 @@ module Arrow
         @include_schema
       end
 
-      def to_protobuf : Bytes
-        w = Arrow::Flight::Protobuf::Writer.new
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
         if c = @catalog
-          w.write_message_field(1, c.to_slice)
+          w.write_string_field(1, c, emit_empty: true)
         end
         if sp = @db_schema_filter_pattern
-          w.write_message_field(2, sp.to_slice)
+          w.write_string_field(2, sp, emit_empty: true)
         end
         if tp = @table_name_filter_pattern
-          w.write_message_field(3, tp.to_slice)
+          w.write_string_field(3, tp, emit_empty: true)
         end
         @table_types.each do |tt|
-          w.write_message_field(4, tt.to_slice)
+          w.write_string_field(4, tt, emit_empty: true)
         end
-        w.write_varint_field(5, 1_i32) if @include_schema
-        w.to_slice
+        w.write_bool_field(5, true) if @include_schema
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandGetTables
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandGetTables
         catalog : String? = nil
         schema_pat : String? = nil
         table_pat : String? = nil
         types = [] of String
         inc_schema = false
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then catalog = r.read_string
           when 2 then schema_pat = r.read_string
           when 3 then table_pat = r.read_string
           when 4 then types << r.read_string
-          when 5 then inc_schema = (r.read_varint != 0_u64)
+          when 5 then inc_schema = r.read_bool
           else        r.skip(wt)
           end
         end
         new(catalog, schema_pat, table_pat, types, inc_schema)
       end
+
+      def self.from_protobuf(bytes : Bytes) : CommandGetTables
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
     end
 
     struct CommandGetTableTypes
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
+      end
+
       def to_protobuf : Bytes
         Bytes.empty
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandGetTableTypes
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandGetTableTypes
         r.each_field { |_fn, wt| r.skip(wt) }
         new
+      end
+
+      def self.from_protobuf(bytes : Bytes) : CommandGetTableTypes
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -579,52 +729,32 @@ module Arrow
       def initialize(@info : Array(UInt32) = [] of UInt32)
       end
 
-      def to_protobuf : Bytes
-        return Bytes.empty if @info.empty?
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
+        return if @info.empty?
         # Proto3 repeated uint32 uses packed length-delimited varint encoding,
         # preserving 0_u32 (SqlInfo::FLIGHT_SQL_SERVER_NAME).
-        packed = IO::Memory.new
-        @info.each do |id|
-          v = id.to_u64
-          loop do
-            b = (v & 0x7F_u64).to_u8
-            v >>= 7
-            if v != 0_u64
-              packed.write_byte(b | 0x80_u8)
-            else
-              packed.write_byte(b)
-              break
-            end
-          end
+        w.write_message(1) do
+          @info.each { |id| w.write_varint(id.to_u64) }
         end
-        w = Arrow::Flight::Protobuf::Writer.new
-        w.write_bytes_field(1, packed.to_slice)
-        w.to_slice
       end
 
-      def self.from_protobuf(bytes : Bytes) : CommandGetSqlInfo
+      def to_protobuf : Bytes
+        return Bytes.empty if @info.empty?
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandGetSqlInfo
         ids = [] of UInt32
-        r = Arrow::Flight::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           if fn == 1
             case wt
             when Arrow::Flight::Protobuf::WIRE_LEN
-              sub = r.read_bytes
-              io = IO::Memory.new(sub, writable: false)
-              while io.pos < sub.size
-                val = 0_u64
-                shift = 0
-                loop do
-                  b = io.read_byte || raise Arrow::Error.new("Unexpected EOF in packed uint32 varint")
-                  val |= ((b.to_u64 & 0x7F_u64) << shift)
-                  break if (b & 0x80_u8) == 0_u8
-                  shift += 7
-                  raise Arrow::Error.new("Packed uint32 varint overflow") if shift > 63
-                end
-                ids << val.to_u32
+              sub = r.read_sub_reader
+              while sub.remaining?
+                ids << sub.read_uint32
               end
             when Arrow::Flight::Protobuf::WIRE_VARINT
-              ids << r.read_varint.to_u32
+              ids << r.read_uint32
             else
               r.skip(wt)
             end
@@ -634,6 +764,10 @@ module Arrow
         end
         new(ids)
       end
+
+      def self.from_protobuf(bytes : Bytes) : CommandGetSqlInfo
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
     end
 
     # ------------------------------------------------------------------
@@ -642,43 +776,57 @@ module Arrow
     module FlightSqlSchemas
       extend self
 
+      GET_CATALOGS = Arrow::Schema.new([
+        Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
+      ])
+
+      GET_DB_SCHEMAS = Arrow::Schema.new([
+        Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("db_schema_name", Arrow::DataType.utf8_view, nullable: false),
+      ])
+
+      GET_TABLES_NO_SCHEMA = Arrow::Schema.new([
+        Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("db_schema_name", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
+      ])
+
+      GET_TABLES_WITH_SCHEMA = Arrow::Schema.new([
+        Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("db_schema_name", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("table_schema", Arrow::DataType.binary_view, nullable: false),
+      ])
+
+      GET_TABLE_TYPES = Arrow::Schema.new([
+        Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
+      ])
+
+      GET_SQL_INFO = Arrow::Schema.new([
+        Arrow::Field.new("info_name", Arrow::DataType.uint32, nullable: false),
+        Arrow::Field.new("value", Arrow::DataType.utf8_view, nullable: false),
+      ])
+
       def get_catalogs : Arrow::Schema
-        Arrow::Schema.new([
-          Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
-        ])
+        GET_CATALOGS
       end
 
       def get_db_schemas : Arrow::Schema
-        Arrow::Schema.new([
-          Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: true),
-          Arrow::Field.new("db_schema_name", Arrow::DataType.utf8_view, nullable: false),
-        ])
+        GET_DB_SCHEMAS
       end
 
       def get_tables(include_schema : Bool = false) : Arrow::Schema
-        fields = [
-          Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: true),
-          Arrow::Field.new("db_schema_name", Arrow::DataType.utf8_view, nullable: true),
-          Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
-          Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
-        ]
-        if include_schema
-          fields << Arrow::Field.new("table_schema", Arrow::DataType.binary_view, nullable: false)
-        end
-        Arrow::Schema.new(fields)
+        include_schema ? GET_TABLES_WITH_SCHEMA : GET_TABLES_NO_SCHEMA
       end
 
       def get_table_types : Arrow::Schema
-        Arrow::Schema.new([
-          Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
-        ])
+        GET_TABLE_TYPES
       end
 
       def get_sql_info : Arrow::Schema
-        Arrow::Schema.new([
-          Arrow::Field.new("info_name", Arrow::DataType.uint32, nullable: false),
-          Arrow::Field.new("value", Arrow::DataType.utf8_view, nullable: false),
-        ])
+        GET_SQL_INFO
       end
     end
   end

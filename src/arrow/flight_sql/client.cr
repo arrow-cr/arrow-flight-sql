@@ -24,7 +24,7 @@ module Arrow
           @cached_schema_bytes : Bytes? = nil,
         )
           cmd = CommandPreparedStatementQuery.new(@handle)
-          @packed_cmd = ProtobufAny.pack(TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY, cmd.to_protobuf)
+          @packed_cmd = ProtobufAny.pack_message(TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY) { |w| cmd.encode_to(w) }
           @descriptor = Arrow::Flight::FlightDescriptor.new(Arrow::Flight::DescriptorType::Cmd, @packed_cmd, [] of String)
         end
 
@@ -66,7 +66,7 @@ module Arrow
         def close : Nil
           @cached_ticket = nil
           req = ActionClosePreparedStatementRequest.new(@handle)
-          packed = ProtobufAny.pack(TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ, req.to_protobuf)
+          packed = ProtobufAny.pack_message(TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ) { |w| req.encode_to(w) }
           @client.flight_client.do_action(Arrow::Flight::Action.new(ACTION_CLOSE_PREPARED_STATEMENT, packed))
           nil
         end
@@ -105,7 +105,7 @@ module Arrow
       # Caller owns the returned `RecordBatch`es and must call `#release` on each.
       def execute(sql : String) : {Arrow::Schema, Array(Arrow::RecordBatch)}
         cmd = CommandStatementQuery.new(sql)
-        packed = ProtobufAny.pack(TYPE_URL_COMMAND_STATEMENT_QUERY, cmd.to_protobuf)
+        packed = ProtobufAny.pack_message(TYPE_URL_COMMAND_STATEMENT_QUERY) { |w| cmd.encode_to(w) }
         execute_flight_sql_command(packed)
       end
 
@@ -113,7 +113,7 @@ module Arrow
       # so the caller can pass `FlightInfo` to `#cancel_query` while streaming.
       def execute_stream(sql : String) : {Arrow::Flight::FlightInfo, Arrow::BatchStream}
         cmd = CommandStatementQuery.new(sql)
-        packed = ProtobufAny.pack(TYPE_URL_COMMAND_STATEMENT_QUERY, cmd.to_protobuf)
+        packed = ProtobufAny.pack_message(TYPE_URL_COMMAND_STATEMENT_QUERY) { |w| cmd.encode_to(w) }
         desc = Arrow::Flight::FlightDescriptor.new(Arrow::Flight::DescriptorType::Cmd, packed, [] of String)
         info = @flight_client.get_flight_info(desc)
         raise Arrow::Error.new("FlightInfo returned no endpoints") if info.endpoints.empty?
@@ -124,27 +124,33 @@ module Arrow
       # Cancels a running Flight SQL query via `DoAction("CancelQuery")`.
       def cancel_query(info : Arrow::Flight::FlightInfo) : CancelResult
         req = ActionCancelQueryRequest.new(info.to_proto)
-        packed = ProtobufAny.pack(TYPE_URL_ACTION_CANCEL_QUERY_REQ, req.to_protobuf)
+        packed = ProtobufAny.pack_message(TYPE_URL_ACTION_CANCEL_QUERY_REQ) { |w| req.encode_to(w) }
         results = @flight_client.do_action(Arrow::Flight::Action.new(ACTION_CANCEL_QUERY, packed))
         return CancelResult::NotCancellable if results.empty?
 
-        any = ProtobufAny.unpack(results[0].body)
-        ActionCancelQueryResult.from_protobuf(any.value).result
+        if res = ProtobufAny.unpack_slices?(results[0].body)
+          ActionCancelQueryResult.from_protobuf(res[1]).result
+        else
+          any = ProtobufAny.unpack(results[0].body)
+          ActionCancelQueryResult.from_protobuf(any.value).result
+        end
       end
 
       # Prepares a SQL statement on the server via `CreatePreparedStatement`.
       def prepare(sql : String) : PreparedStatement
         req = ActionCreatePreparedStatementRequest.new(sql)
-        packed = ProtobufAny.pack(TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ, req.to_protobuf)
+        packed = ProtobufAny.pack_message(TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ) { |w| req.encode_to(w) }
         results = @flight_client.do_action(Arrow::Flight::Action.new(ACTION_CREATE_PREPARED_STATEMENT, packed))
         raise Arrow::Error.new("CreatePreparedStatement returned no results") if results.empty?
 
-        any = ProtobufAny.unpack(results[0].body)
-        unless any.type_url == TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES
-          raise Arrow::Error.new("Unexpected CreatePreparedStatement result type_url: #{any.type_url.inspect}")
+        unpacked = ProtobufAny.unpack_slices?(results[0].body)
+        raise Arrow::Error.new("Invalid google.protobuf.Any payload: missing type_url") unless unpacked
+        type_url, val_slice = unpacked
+        unless type_url == TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES
+          raise Arrow::Error.new("Unexpected CreatePreparedStatement result type_url: #{type_url.inspect}")
         end
 
-        res = ActionCreatePreparedStatementResult.from_protobuf(any.value)
+        res = ActionCreatePreparedStatementResult.from_protobuf(val_slice)
         ds_schema = Arrow::Flight::WireCodec.decode_schema(res.dataset_schema)
         param_schema = res.parameter_schema.empty? ? nil : Arrow::Flight::WireCodec.decode_schema(res.parameter_schema)
         PreparedStatement.new(self, res.prepared_statement_handle, ds_schema, param_schema, res.dataset_schema)

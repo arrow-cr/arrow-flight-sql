@@ -167,9 +167,10 @@ module Arrow
       # ------------------------------------------------------------------
 
       def get_flight_info(descriptor : Arrow::Flight::FlightDescriptor) : Arrow::Flight::FlightInfo
-        if descriptor.type.cmd? && (any = ProtobufAny.unpack?(descriptor.cmd))
-          if any.type_url.starts_with?(FLIGHT_SQL_TYPE_URL_PREFIX)
-            return dispatch_flight_sql_get_flight_info(descriptor, any)
+        if descriptor.type.cmd? && (unpacked = ProtobufAny.unpack_slices?(descriptor.cmd))
+          type_url, value_slice = unpacked
+          if type_url.starts_with?(FLIGHT_SQL_TYPE_URL_PREFIX)
+            return dispatch_flight_sql_get_flight_info(descriptor, type_url, value_slice)
           end
         end
         get_flight_info_fallback(descriptor)
@@ -177,9 +178,10 @@ module Arrow
 
       def do_get(ticket : Arrow::Flight::Ticket) : Arrow::BatchStream
         raw_bytes = ticket.ticket
-        if any = ProtobufAny.unpack?(raw_bytes)
-          if any.type_url.starts_with?(FLIGHT_SQL_TYPE_URL_PREFIX)
-            return dispatch_flight_sql_do_get(any, raw_bytes)
+        if unpacked = ProtobufAny.unpack_slices?(raw_bytes)
+          type_url, value_slice = unpacked
+          if type_url.starts_with?(FLIGHT_SQL_TYPE_URL_PREFIX)
+            return dispatch_flight_sql_do_get(type_url, value_slice, raw_bytes)
           end
         end
         do_get_fallback(ticket)
@@ -190,9 +192,10 @@ module Arrow
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
       ) : Arrow::Flight::PutResult
-        if descriptor.type.cmd? && (any = ProtobufAny.unpack?(descriptor.cmd))
-          if any.type_url == TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
-            cmd = CommandPreparedStatementQuery.from_protobuf(any.value)
+        if descriptor.type.cmd? && (unpacked = ProtobufAny.unpack_slices?(descriptor.cmd))
+          type_url, value_slice = unpacked
+          if type_url == TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
+            cmd = CommandPreparedStatementQuery.from_protobuf(value_slice)
             res = do_put_prepared_statement_query(cmd, schema, batches)
             return Arrow::Flight::PutResult.new(res.to_protobuf)
           end
@@ -203,34 +206,41 @@ module Arrow
       def do_action(action : Arrow::Flight::Action) : Array(Arrow::Flight::ActionResult)
         case action.type
         when ACTION_CREATE_PREPARED_STATEMENT
-          any = ProtobufAny.unpack(action.body)
-          unless any.type_url == TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ
-            raise Arrow::Error.new("Expected #{TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ}, got #{any.type_url.inspect}")
+          unpacked = ProtobufAny.unpack_slices?(action.body)
+          raise Arrow::Error.new("Invalid google.protobuf.Any payload: missing type_url") unless unpacked
+          type_url, value_slice = unpacked
+          unless type_url == TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ
+            raise Arrow::Error.new("Expected #{TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_REQ}, got #{type_url.inspect}")
           end
-          req = ActionCreatePreparedStatementRequest.from_protobuf(any.value)
+          req = ActionCreatePreparedStatementRequest.from_protobuf(value_slice)
           res = do_action_create_prepared_statement(req)
-          packed = ProtobufAny.pack(TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES, res.to_protobuf)
+          packed = ProtobufAny.pack_message(TYPE_URL_ACTION_CREATE_PREPARED_STATEMENT_RES) { |w| res.encode_to(w) }
           [Arrow::Flight::ActionResult.new(packed)]
         when ACTION_CLOSE_PREPARED_STATEMENT
-          any = ProtobufAny.unpack(action.body)
-          unless any.type_url == TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ
-            raise Arrow::Error.new("Expected #{TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ}, got #{any.type_url.inspect}")
+          unpacked = ProtobufAny.unpack_slices?(action.body)
+          raise Arrow::Error.new("Invalid google.protobuf.Any payload: missing type_url") unless unpacked
+          type_url, value_slice = unpacked
+          unless type_url == TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ
+            raise Arrow::Error.new("Expected #{TYPE_URL_ACTION_CLOSE_PREPARED_STATEMENT_REQ}, got #{type_url.inspect}")
           end
-          req = ActionClosePreparedStatementRequest.from_protobuf(any.value)
+          req = ActionClosePreparedStatementRequest.from_protobuf(value_slice)
           do_action_close_prepared_statement(req)
           [] of Arrow::Flight::ActionResult
         when ACTION_CANCEL_QUERY
-          req = if any = ProtobufAny.unpack?(action.body)
-                  if any.type_url == TYPE_URL_ACTION_CANCEL_QUERY_REQ
-                    ActionCancelQueryRequest.from_protobuf(any.value)
+          req = if unpacked = ProtobufAny.unpack_slices?(action.body)
+                  type_url, value_slice = unpacked
+                  if type_url == TYPE_URL_ACTION_CANCEL_QUERY_REQ
+                    ActionCancelQueryRequest.from_protobuf(value_slice)
                   else
-                    ActionCancelQueryRequest.new(any.value)
+                    owned = Bytes.new(value_slice.size)
+                    Intrinsics.memcpy(owned.to_unsafe.as(Void*), value_slice.to_unsafe.as(Void*), value_slice.size.to_u64, false) unless value_slice.empty?
+                    ActionCancelQueryRequest.new(owned)
                   end
                 else
                   ActionCancelQueryRequest.from_protobuf(action.body)
                 end
           res = do_action_cancel_query(req)
-          packed = ProtobufAny.pack(TYPE_URL_ACTION_CANCEL_QUERY_RES, res.to_protobuf)
+          packed = ProtobufAny.pack_message(TYPE_URL_ACTION_CANCEL_QUERY_RES) { |w| res.encode_to(w) }
           [Arrow::Flight::ActionResult.new(packed)]
         when ACTION_CANCEL_FLIGHT_INFO
           req = ActionCancelQueryRequest.from_protobuf(action.body)
@@ -257,48 +267,49 @@ module Arrow
 
       private def dispatch_flight_sql_get_flight_info(
         descriptor : Arrow::Flight::FlightDescriptor,
-        any : ProtobufAny,
+        type_url : String,
+        value_slice : Bytes,
       ) : Arrow::Flight::FlightInfo
-        case any.type_url
+        case type_url
         when TYPE_URL_COMMAND_STATEMENT_QUERY
-          get_flight_info_statement(CommandStatementQuery.from_protobuf(any.value), descriptor)
+          get_flight_info_statement(CommandStatementQuery.from_protobuf(value_slice), descriptor)
         when TYPE_URL_COMMAND_STATEMENT_SUBSTRAIT_PLAN
-          get_flight_info_substrait_plan(CommandStatementSubstraitPlan.from_protobuf(any.value), descriptor)
+          get_flight_info_substrait_plan(CommandStatementSubstraitPlan.from_protobuf(value_slice), descriptor)
         when TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
-          get_flight_info_prepared_statement(CommandPreparedStatementQuery.from_protobuf(any.value), descriptor)
+          get_flight_info_prepared_statement(CommandPreparedStatementQuery.from_protobuf(value_slice), descriptor)
         when TYPE_URL_COMMAND_GET_CATALOGS
-          get_flight_info_catalogs(CommandGetCatalogs.from_protobuf(any.value), descriptor)
+          get_flight_info_catalogs(CommandGetCatalogs.from_protobuf(value_slice), descriptor)
         when TYPE_URL_COMMAND_GET_DB_SCHEMAS
-          get_flight_info_db_schemas(CommandGetDbSchemas.from_protobuf(any.value), descriptor)
+          get_flight_info_db_schemas(CommandGetDbSchemas.from_protobuf(value_slice), descriptor)
         when TYPE_URL_COMMAND_GET_TABLES
-          get_flight_info_tables(CommandGetTables.from_protobuf(any.value), descriptor)
+          get_flight_info_tables(CommandGetTables.from_protobuf(value_slice), descriptor)
         when TYPE_URL_COMMAND_GET_TABLE_TYPES
-          get_flight_info_table_types(CommandGetTableTypes.from_protobuf(any.value), descriptor)
+          get_flight_info_table_types(CommandGetTableTypes.from_protobuf(value_slice), descriptor)
         when TYPE_URL_COMMAND_GET_SQL_INFO
-          get_flight_info_sql_info(CommandGetSqlInfo.from_protobuf(any.value), descriptor)
+          get_flight_info_sql_info(CommandGetSqlInfo.from_protobuf(value_slice), descriptor)
         else
-          raise Arrow::UnsupportedError.new("Unsupported Flight SQL command: #{any.type_url.inspect}")
+          raise Arrow::UnsupportedError.new("Unsupported Flight SQL command: #{type_url.inspect}")
         end
       end
 
-      private def dispatch_flight_sql_do_get(any : ProtobufAny, raw_ticket : Bytes) : Arrow::BatchStream
-        case any.type_url
+      private def dispatch_flight_sql_do_get(type_url : String, value_slice : Bytes, raw_ticket : Bytes) : Arrow::BatchStream
+        case type_url
         when TYPE_URL_TICKET_STATEMENT_QUERY
-          do_get_statement(TicketStatementQuery.from_protobuf(any.value), raw_ticket)
+          do_get_statement(TicketStatementQuery.from_protobuf(value_slice), raw_ticket)
         when TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY
-          do_get_prepared_statement(CommandPreparedStatementQuery.from_protobuf(any.value), raw_ticket)
+          do_get_prepared_statement(CommandPreparedStatementQuery.from_protobuf(value_slice), raw_ticket)
         when TYPE_URL_COMMAND_GET_CATALOGS
-          do_get_catalogs(CommandGetCatalogs.from_protobuf(any.value))
+          do_get_catalogs(CommandGetCatalogs.from_protobuf(value_slice))
         when TYPE_URL_COMMAND_GET_DB_SCHEMAS
-          do_get_db_schemas(CommandGetDbSchemas.from_protobuf(any.value))
+          do_get_db_schemas(CommandGetDbSchemas.from_protobuf(value_slice))
         when TYPE_URL_COMMAND_GET_TABLES
-          do_get_tables(CommandGetTables.from_protobuf(any.value))
+          do_get_tables(CommandGetTables.from_protobuf(value_slice))
         when TYPE_URL_COMMAND_GET_TABLE_TYPES
-          do_get_table_types(CommandGetTableTypes.from_protobuf(any.value))
+          do_get_table_types(CommandGetTableTypes.from_protobuf(value_slice))
         when TYPE_URL_COMMAND_GET_SQL_INFO
-          do_get_sql_info(CommandGetSqlInfo.from_protobuf(any.value))
+          do_get_sql_info(CommandGetSqlInfo.from_protobuf(value_slice))
         else
-          raise Arrow::UnsupportedError.new("Unsupported Flight SQL ticket: #{any.type_url.inspect}")
+          raise Arrow::UnsupportedError.new("Unsupported Flight SQL ticket: #{type_url.inspect}")
         end
       end
     end
