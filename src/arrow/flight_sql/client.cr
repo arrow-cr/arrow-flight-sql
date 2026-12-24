@@ -30,8 +30,11 @@ module Arrow
       # end
       # ```
       class PreparedStatement
+        # Opaque server-issued prepared statement handle.
         getter handle : Bytes
+        # Result schema returned when executing this prepared statement.
         getter dataset_schema : Arrow::Schema
+        # Parameter schema expected by `#set_parameters`, or `nil` if unparameterized.
         getter parameter_schema : Arrow::Schema?
 
         @client : Client
@@ -40,6 +43,7 @@ module Arrow
         @cached_schema_bytes : Bytes?
         @cached_ticket : Arrow::Flight::Ticket? = nil
 
+        # Creates a `PreparedStatement` handle bound to `client`.
         def initialize(
           @client : Client,
           @handle : Bytes,
@@ -100,10 +104,21 @@ module Arrow
         end
       end
 
+      # Underlying `Arrow::Flight::FlightClient` used for RPC transport.
       getter flight_client : Arrow::Flight::FlightClient
+      # Memory pool used to allocate decoded Arrow buffers.
       getter pool : Arrow::MemoryPool
 
       # Connects to a remote Arrow Flight SQL server at `host:port`.
+      #
+      # ```
+      # client = Arrow::FlightSql::Client.connect("127.0.0.1", 8815)
+      # begin
+      #   puts client.get_catalogs
+      # ensure
+      #   client.close
+      # end
+      # ```
       def self.connect(
         host : String,
         port : Int32,
@@ -124,6 +139,7 @@ module Arrow
         )
       end
 
+      # Creates a Flight SQL client wrapping an existing `flight_client` and memory `pool`.
       def initialize(
         @flight_client : Arrow::Flight::FlightClient,
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -304,11 +320,13 @@ module Arrow
         @flight_client.close
       end
 
+      # :nodoc:
       protected def execute_flight_sql_command(packed_any : Bytes) : {Arrow::Schema, Array(Arrow::RecordBatch)}
         desc = Arrow::Flight::FlightDescriptor.new(Arrow::Flight::DescriptorType::Cmd, packed_any, [] of String)
         execute_flight_sql_descriptor(desc, nil, nil)
       end
 
+      # :nodoc:
       protected def execute_flight_sql_ticket(
         ticket : Arrow::Flight::Ticket,
         schema : Arrow::Schema,
@@ -324,6 +342,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       protected def execute_prepared_descriptor(
         desc : Arrow::Flight::FlightDescriptor,
         packed_cmd : Bytes,
@@ -357,6 +376,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       protected def execute_flight_sql_descriptor(
         desc : Arrow::Flight::FlightDescriptor,
         cached_schema_bytes : Bytes?,
@@ -385,6 +405,7 @@ module Arrow
       end
     end
 
+    # Backwards-compatible alias for `Arrow::FlightSql::Client`.
     alias FlightSqlClient = Client
   end
 end

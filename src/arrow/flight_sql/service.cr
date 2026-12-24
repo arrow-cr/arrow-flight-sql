@@ -209,6 +209,7 @@ module Arrow
         get_flight_info_fallback(descriptor)
       end
 
+      # Dispatches `DoGet` to the appropriate Flight SQL handler or `#do_get_fallback`.
       def do_get(ticket : Arrow::Flight::Ticket) : Arrow::BatchStream
         raw_bytes = ticket.ticket
         if unpacked = ProtobufAny.unpack_slices?(raw_bytes)
@@ -220,6 +221,7 @@ module Arrow
         do_get_fallback(ticket)
       end
 
+      # Dispatches `DoPut` to `#do_put_prepared_statement_query` or `#do_put_fallback`.
       def do_put(
         descriptor : Arrow::Flight::FlightDescriptor,
         schema : Arrow::Schema,
@@ -236,6 +238,7 @@ module Arrow
         do_put_fallback(descriptor, schema, batches)
       end
 
+      # Dispatches `DoAction` to the Flight SQL action handlers or `#do_action_fallback`.
       def do_action(action : Arrow::Flight::Action) : Array(Arrow::Flight::ActionResult)
         case action.type
         when ACTION_CREATE_PREPARED_STATEMENT
@@ -284,6 +287,8 @@ module Arrow
         end
       end
 
+      # Helper that constructs a single-endpoint `Arrow::Flight::FlightInfo`
+      # encoding `schema`, `descriptor`, `ticket_bytes`, and `#flight_sql_location_uri`.
       protected def make_flight_sql_info(
         schema : Arrow::Schema,
         descriptor : Arrow::Flight::FlightDescriptor,
