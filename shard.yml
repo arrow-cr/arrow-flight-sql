@@ -10,7 +10,7 @@ description: |
 dependencies:
   arrow-flight:
     github: arrow-cr/arrow-flight
-    branch: main
+    version: ~> 1.0.0
 
 homepage: https://github.com/arrow-cr/arrow-flight-sql
 repository: https://github.com/arrow-cr/arrow-flight-sql

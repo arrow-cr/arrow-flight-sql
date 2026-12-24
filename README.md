@@ -27,7 +27,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-flight-sql:
     github: arrow-cr/arrow-flight-sql
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.
