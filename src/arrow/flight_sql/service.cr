@@ -8,6 +8,25 @@ module Arrow
     # `GetFlightInfo`, `DoGet`, `DoPut`, and `DoAction` RPCs and dispatches to
     # clean overridable handler methods so any SQL engine can expose Flight SQL
     # over `Arrow::Flight::FlightServer`.
+    #
+    # ```
+    # class MySqlService
+    #   include Arrow::FlightSql::Service
+    #
+    #   def get_flight_info_statement(cmd, descriptor) : Arrow::Flight::FlightInfo
+    #     ticket = Arrow::FlightSql::TicketStatementQuery.new(cmd.query.to_slice)
+    #     packed = Arrow::FlightSql::ProtobufAny.pack(
+    #       Arrow::FlightSql::TYPE_URL_TICKET_STATEMENT_QUERY,
+    #       ticket.to_protobuf,
+    #     )
+    #     make_flight_sql_info(my_schema, descriptor, packed)
+    #   end
+    #
+    #   def do_get_statement(ticket, raw_ticket) : Arrow::BatchStream
+    #     run_query(String.new(ticket.statement_handle))
+    #   end
+    # end
+    # ```
     module Service
       include Arrow::Flight::FlightService
 
@@ -16,20 +35,19 @@ module Arrow
         ""
       end
 
-      # ------------------------------------------------------------------
-      # Overridable Flight SQL Handlers
-      # ------------------------------------------------------------------
-
+      # Handles `GetFlightInfo` for an ad-hoc `CommandStatementQuery`.
       abstract def get_flight_info_statement(
         cmd : CommandStatementQuery,
         descriptor : Arrow::Flight::FlightDescriptor,
       ) : Arrow::Flight::FlightInfo
 
+      # Handles `DoGet` for a `TicketStatementQuery` previously issued by `#get_flight_info_statement`.
       abstract def do_get_statement(
         ticket : TicketStatementQuery,
         raw_ticket : Bytes,
       ) : Arrow::BatchStream
 
+      # Handles `GetFlightInfo` for a `CommandStatementSubstraitPlan` (override to support Substrait).
       def get_flight_info_substrait_plan(
         cmd : CommandStatementSubstraitPlan,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -37,6 +55,7 @@ module Arrow
         raise Arrow::UnsupportedError.new("CommandStatementSubstraitPlan is not implemented")
       end
 
+      # Handles `GetFlightInfo` for a `CommandPreparedStatementQuery`.
       def get_flight_info_prepared_statement(
         cmd : CommandPreparedStatementQuery,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -44,6 +63,7 @@ module Arrow
         raise Arrow::UnsupportedError.new("CommandPreparedStatementQuery is not implemented")
       end
 
+      # Handles `DoGet` for a `CommandPreparedStatementQuery` ticket.
       def do_get_prepared_statement(
         cmd : CommandPreparedStatementQuery,
         raw_ticket : Bytes,
@@ -51,6 +71,8 @@ module Arrow
         raise Arrow::UnsupportedError.new("CommandPreparedStatementQuery DoGet is not implemented")
       end
 
+      # Handles `DoPut` parameter binding for a `CommandPreparedStatementQuery`.
+      # Implementations take ownership of `batches` and must release them.
       def do_put_prepared_statement_query(
         cmd : CommandPreparedStatementQuery,
         schema : Arrow::Schema,
@@ -60,24 +82,28 @@ module Arrow
         raise Arrow::UnsupportedError.new("Prepared statement parameter binding is not implemented")
       end
 
+      # Handles `DoAction("CreatePreparedStatement")` and returns the prepared handle and schemas.
       def do_action_create_prepared_statement(
         req : ActionCreatePreparedStatementRequest,
       ) : ActionCreatePreparedStatementResult
         raise Arrow::UnsupportedError.new("CreatePreparedStatement is not implemented")
       end
 
+      # Handles `DoAction("ClosePreparedStatement")` to release server-side prepared statement resources.
       def do_action_close_prepared_statement(
         req : ActionClosePreparedStatementRequest,
       ) : Nil
         raise Arrow::UnsupportedError.new("ClosePreparedStatement is not implemented")
       end
 
+      # Handles `DoAction("CancelQuery")` / `DoAction("CancelFlightInfo")`.
       def do_action_cancel_query(
         req : ActionCancelQueryRequest,
       ) : ActionCancelQueryResult
         ActionCancelQueryResult.new(CancelResult::NotCancellable)
       end
 
+      # Handles `GetFlightInfo` for `CommandGetCatalogs`.
       def get_flight_info_catalogs(
         cmd : CommandGetCatalogs,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -85,10 +111,12 @@ module Arrow
         make_flight_sql_info(FlightSqlSchemas.get_catalogs, descriptor, descriptor.cmd)
       end
 
+      # Handles `DoGet` for `CommandGetCatalogs`, streaming rows matching `FlightSqlSchemas::GET_CATALOGS`.
       def do_get_catalogs(cmd : CommandGetCatalogs) : Arrow::BatchStream
         Arrow::SingleBatchStream.new(FlightSqlSchemas.get_catalogs, nil)
       end
 
+      # Handles `GetFlightInfo` for `CommandGetDbSchemas`.
       def get_flight_info_db_schemas(
         cmd : CommandGetDbSchemas,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -96,10 +124,12 @@ module Arrow
         make_flight_sql_info(FlightSqlSchemas.get_db_schemas, descriptor, descriptor.cmd)
       end
 
+      # Handles `DoGet` for `CommandGetDbSchemas`, streaming rows matching `FlightSqlSchemas::GET_DB_SCHEMAS`.
       def do_get_db_schemas(cmd : CommandGetDbSchemas) : Arrow::BatchStream
         Arrow::SingleBatchStream.new(FlightSqlSchemas.get_db_schemas, nil)
       end
 
+      # Handles `GetFlightInfo` for `CommandGetTables`.
       def get_flight_info_tables(
         cmd : CommandGetTables,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -107,10 +137,12 @@ module Arrow
         make_flight_sql_info(FlightSqlSchemas.get_tables(cmd.include_schema?), descriptor, descriptor.cmd)
       end
 
+      # Handles `DoGet` for `CommandGetTables`, streaming rows matching `FlightSqlSchemas.get_tables`.
       def do_get_tables(cmd : CommandGetTables) : Arrow::BatchStream
         Arrow::SingleBatchStream.new(FlightSqlSchemas.get_tables(cmd.include_schema?), nil)
       end
 
+      # Handles `GetFlightInfo` for `CommandGetTableTypes`.
       def get_flight_info_table_types(
         cmd : CommandGetTableTypes,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -118,10 +150,12 @@ module Arrow
         make_flight_sql_info(FlightSqlSchemas.get_table_types, descriptor, descriptor.cmd)
       end
 
+      # Handles `DoGet` for `CommandGetTableTypes`, streaming rows matching `FlightSqlSchemas::GET_TABLE_TYPES`.
       def do_get_table_types(cmd : CommandGetTableTypes) : Arrow::BatchStream
         Arrow::SingleBatchStream.new(FlightSqlSchemas.get_table_types, nil)
       end
 
+      # Handles `GetFlightInfo` for `CommandGetSqlInfo`.
       def get_flight_info_sql_info(
         cmd : CommandGetSqlInfo,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -129,22 +163,22 @@ module Arrow
         make_flight_sql_info(FlightSqlSchemas.get_sql_info, descriptor, descriptor.cmd)
       end
 
+      # Handles `DoGet` for `CommandGetSqlInfo`, streaming rows matching `FlightSqlSchemas::GET_SQL_INFO`.
       def do_get_sql_info(cmd : CommandGetSqlInfo) : Arrow::BatchStream
         Arrow::SingleBatchStream.new(FlightSqlSchemas.get_sql_info, nil)
       end
 
-      # ------------------------------------------------------------------
-      # Optional Fallback Hooks for Non-Flight-SQL RPCs
-      # ------------------------------------------------------------------
-
+      # Fallback hook for non-Flight-SQL `GetFlightInfo` descriptors.
       def get_flight_info_fallback(descriptor : Arrow::Flight::FlightDescriptor) : Arrow::Flight::FlightInfo
         raise Arrow::UnsupportedError.new("Unsupported FlightDescriptor: #{descriptor.type}")
       end
 
+      # Fallback hook for non-Flight-SQL `DoGet` tickets.
       def do_get_fallback(ticket : Arrow::Flight::Ticket) : Arrow::BatchStream
         raise Arrow::UnsupportedError.new("Unsupported Flight ticket")
       end
 
+      # Fallback hook for non-Flight-SQL `DoPut` uploads.
       def do_put_fallback(
         descriptor : Arrow::Flight::FlightDescriptor,
         schema : Arrow::Schema,
@@ -154,18 +188,17 @@ module Arrow
         raise Arrow::UnsupportedError.new("Unsupported Flight DoPut")
       end
 
+      # Fallback hook for unknown `DoAction` requests.
       def do_action_fallback(action : Arrow::Flight::Action) : Array(Arrow::Flight::ActionResult)
         raise Arrow::UnsupportedError.new("Unknown Flight SQL action: #{action.type.inspect}")
       end
 
+      # Lists available flights (defaults to an empty array).
       def list_flights(criteria : Arrow::Flight::Criteria) : Array(Arrow::Flight::FlightInfo)
         [] of Arrow::Flight::FlightInfo
       end
 
-      # ------------------------------------------------------------------
-      # Arrow::Flight::FlightService Dispatch Implementation
-      # ------------------------------------------------------------------
-
+      # Dispatches `GetFlightInfo` to the appropriate Flight SQL handler or `#get_flight_info_fallback`.
       def get_flight_info(descriptor : Arrow::Flight::FlightDescriptor) : Arrow::Flight::FlightInfo
         if descriptor.type.cmd? && (unpacked = ProtobufAny.unpack_slices?(descriptor.cmd))
           type_url, value_slice = unpacked

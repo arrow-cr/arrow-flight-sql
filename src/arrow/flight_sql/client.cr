@@ -3,8 +3,32 @@ require "./protocol"
 module Arrow
   module FlightSql
     # Pure-Crystal Apache Arrow Flight SQL client built on `Arrow::Flight::FlightClient`.
+    #
+    # ```
+    # client = Arrow::FlightSql::Client.connect("127.0.0.1", 8815)
+    # begin
+    #   schema, batches = client.execute("SELECT 1 AS n")
+    #   begin
+    #     puts batches.sum(&.row_count)
+    #   ensure
+    #     batches.each(&.release)
+    #   end
+    # ensure
+    #   client.close
+    # end
+    # ```
     class Client
       # Handle to a server-side prepared SQL statement.
+      #
+      # ```
+      # prep = client.prepare("SELECT * FROM users WHERE id = ?")
+      # begin
+      #   schema, batches = prep.execute
+      #   batches.each(&.release)
+      # ensure
+      #   prep.close
+      # end
+      # ```
       class PreparedStatement
         getter handle : Bytes
         getter dataset_schema : Arrow::Schema
@@ -41,6 +65,8 @@ module Arrow
           nil
         end
 
+        # Executes this prepared statement and collects all result batches.
+        # Caller owns the returned `RecordBatch`es and must call `#release` on each.
         def execute : {Arrow::Schema, Array(Arrow::RecordBatch)}
           if ticket = @cached_ticket
             return @client.execute_flight_sql_ticket(ticket, @dataset_schema)
@@ -56,6 +82,7 @@ module Arrow
           {schema, batches}
         end
 
+        # Plans and begins streaming this prepared statement, returning `{FlightInfo, Arrow::BatchStream}`.
         def execute_stream : {Arrow::Flight::FlightInfo, Arrow::BatchStream}
           info = @client.flight_client.get_flight_info(@descriptor)
           raise Arrow::Error.new("FlightInfo returned no endpoints") if info.endpoints.empty?
@@ -63,6 +90,7 @@ module Arrow
           {info, stream}
         end
 
+        # Closes this prepared statement on the server via `ClosePreparedStatement`.
         def close : Nil
           @cached_ticket = nil
           req = ActionClosePreparedStatementRequest.new(@handle)
@@ -75,6 +103,7 @@ module Arrow
       getter flight_client : Arrow::Flight::FlightClient
       getter pool : Arrow::MemoryPool
 
+      # Connects to a remote Arrow Flight SQL server at `host:port`.
       def self.connect(
         host : String,
         port : Int32,
@@ -270,6 +299,7 @@ module Arrow
         out
       end
 
+      # Closes the underlying `Arrow::Flight::FlightClient` connection.
       def close : Nil
         @flight_client.close
       end

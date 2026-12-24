@@ -1,10 +1,26 @@
 require "arrow-flight"
 
 module Arrow
+  # Pure-Crystal Apache Arrow Flight SQL wire protocol, abstract server
+  # service mixin (`Service`), and streaming client (`Client`).
+  #
+  # ```
+  # require "arrow-flight-sql"
+  #
+  # client = Arrow::FlightSql::Client.connect("127.0.0.1", 8815)
+  # begin
+  #   schema, batches = client.execute("SELECT 1 AS n")
+  #   begin
+  #     puts "Returned #{batches.sum(&.row_count)} rows for #{schema.fields.map(&.name)}"
+  #   ensure
+  #     batches.each(&.release)
+  #   end
+  # ensure
+  #   client.close
+  # end
+  # ```
   module FlightSql
-    # ------------------------------------------------------------------
-    # Official Apache Arrow Flight SQL Type URLs, Actions, & SqlInfo IDs
-    # ------------------------------------------------------------------
+    # Type URL prefix for official Apache Arrow Flight SQL `google.protobuf.Any` messages.
     FLIGHT_SQL_TYPE_URL_PREFIX = "type.googleapis.com/arrow.flight.protocol.sql."
 
     TYPE_URL_COMMAND_STATEMENT_QUERY              = "#{FLIGHT_SQL_TYPE_URL_PREFIX}CommandStatementQuery"
@@ -48,9 +64,8 @@ module Arrow
       SQL_TRANSACTIONS_SUPPORTED      = 554_u32
     end
 
-    # ------------------------------------------------------------------
-    # `google.protobuf.Any` Envelope (field 1: type_url, field 2: value)
-    # ------------------------------------------------------------------
+    # Protobuf `google.protobuf.Any` wire envelope (field 1: `type_url`, field 2: `value`)
+    # used to wrap Flight SQL commands, tickets, and action requests/results.
     struct ProtobufAny
       ANY_PREFIX_BYTES = "type.googleapis.com/".to_slice
 
@@ -222,10 +237,7 @@ module Arrow
       end
     end
 
-    # ------------------------------------------------------------------
-    # Official `arrow.flight.protocol.sql.*` Wire Messages
-    # ------------------------------------------------------------------
-
+    # Flight SQL `CommandStatementQuery` message executing an ad-hoc SQL statement.
     struct CommandStatementQuery
       getter query : String
       getter transaction_id : Bytes?
@@ -262,6 +274,7 @@ module Arrow
       end
     end
 
+    # Serialized Substrait plan bytes and version metadata carried by `CommandStatementSubstraitPlan`.
     struct SubstraitPlan
       getter plan : Bytes
       getter version : String
@@ -296,6 +309,7 @@ module Arrow
       end
     end
 
+    # Flight SQL `CommandStatementSubstraitPlan` message executing a Substrait query plan.
     struct CommandStatementSubstraitPlan
       getter plan : SubstraitPlan?
       getter transaction_id : Bytes?
@@ -334,6 +348,7 @@ module Arrow
       end
     end
 
+    # Flight SQL `TicketStatementQuery` returned in a `FlightEndpoint` for fetching statement results via `DoGet`.
     struct TicketStatementQuery
       getter statement_handle : Bytes
 
@@ -361,6 +376,7 @@ module Arrow
       end
     end
 
+    # Flight SQL `CommandPreparedStatementQuery` referencing a server-side prepared statement handle.
     struct CommandPreparedStatementQuery
       getter prepared_statement_handle : Bytes
 
@@ -388,6 +404,7 @@ module Arrow
       end
     end
 
+    # Request payload for the `CreatePreparedStatement` Flight SQL action.
     struct ActionCreatePreparedStatementRequest
       getter query : String
       getter transaction_id : Bytes?
@@ -424,6 +441,7 @@ module Arrow
       end
     end
 
+    # Result payload returned by `CreatePreparedStatement`, containing the handle and Arrow IPC schemas.
     struct ActionCreatePreparedStatementResult
       getter prepared_statement_handle : Bytes
       getter dataset_schema : Bytes
@@ -466,6 +484,7 @@ module Arrow
       end
     end
 
+    # Request payload for the `ClosePreparedStatement` Flight SQL action.
     struct ActionClosePreparedStatementRequest
       getter prepared_statement_handle : Bytes
 
@@ -493,6 +512,7 @@ module Arrow
       end
     end
 
+    # Result payload returned by `DoPut` when binding parameters to a prepared statement.
     struct DoPutPreparedStatementResult
       getter prepared_statement_handle : Bytes?
 
@@ -530,6 +550,7 @@ module Arrow
       NotCancellable = 3
     end
 
+    # Request payload for the `CancelQuery` / `CancelFlightInfo` Flight SQL actions.
     struct ActionCancelQueryRequest
       getter info : Bytes
 
@@ -557,6 +578,7 @@ module Arrow
       end
     end
 
+    # Result payload returned by `CancelQuery` indicating the cancellation outcome.
     struct ActionCancelQueryResult
       getter result : CancelResult
 
@@ -585,6 +607,7 @@ module Arrow
       end
     end
 
+    # Flight SQL metadata command listing available database catalogs.
     struct CommandGetCatalogs
       def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
       end
@@ -603,6 +626,7 @@ module Arrow
       end
     end
 
+    # Flight SQL metadata command listing database schemas matching optional catalog and pattern filters.
     struct CommandGetDbSchemas
       getter catalog : String?
       getter db_schema_filter_pattern : String?
@@ -641,6 +665,7 @@ module Arrow
       end
     end
 
+    # Flight SQL metadata command listing tables matching optional catalog, schema, name, and type filters.
     struct CommandGetTables
       getter catalog : String?
       getter db_schema_filter_pattern : String?
@@ -705,6 +730,7 @@ module Arrow
       end
     end
 
+    # Flight SQL metadata command listing supported table types (e.g. `"TABLE"`, `"VIEW"`).
     struct CommandGetTableTypes
       def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
       end
@@ -723,6 +749,7 @@ module Arrow
       end
     end
 
+    # Flight SQL metadata command requesting server capability values for specific `SqlInfo` IDs.
     struct CommandGetSqlInfo
       getter info : Array(UInt32)
 
@@ -770,9 +797,7 @@ module Arrow
       end
     end
 
-    # ------------------------------------------------------------------
-    # Arrow Flight SQL Metadata Schemas
-    # ------------------------------------------------------------------
+    # Canonical Arrow `Schema` definitions for Flight SQL metadata result streams.
     module FlightSqlSchemas
       extend self
 
