@@ -1,4 +1,5 @@
 require "arrow-flight"
+require "./info_values"
 
 # Apache Arrow columnar data platform for Crystal.
 module Arrow
@@ -30,6 +31,10 @@ module Arrow
     TYPE_URL_COMMAND_STATEMENT_SUBSTRAIT_PLAN = "#{FLIGHT_SQL_TYPE_URL_PREFIX}CommandStatementSubstraitPlan"
     # `google.protobuf.Any` type URL for `CommandPreparedStatementQuery`.
     TYPE_URL_COMMAND_PREPARED_STATEMENT_QUERY = "#{FLIGHT_SQL_TYPE_URL_PREFIX}CommandPreparedStatementQuery"
+    # `google.protobuf.Any` type URL for `CommandStatementUpdate`.
+    TYPE_URL_COMMAND_STATEMENT_UPDATE = "#{FLIGHT_SQL_TYPE_URL_PREFIX}CommandStatementUpdate"
+    # `google.protobuf.Any` type URL for `CommandPreparedStatementUpdate`.
+    TYPE_URL_COMMAND_PREPARED_STATEMENT_UPDATE = "#{FLIGHT_SQL_TYPE_URL_PREFIX}CommandPreparedStatementUpdate"
     # `google.protobuf.Any` type URL for `CommandGetCatalogs`.
     TYPE_URL_COMMAND_GET_CATALOGS = "#{FLIGHT_SQL_TYPE_URL_PREFIX}CommandGetCatalogs"
     # `google.protobuf.Any` type URL for `CommandGetDbSchemas`.
@@ -83,6 +88,22 @@ module Arrow
       FLIGHT_SQL_SERVER_SQL = 4_u32
       # Whether the server supports Substrait plans (`5`).
       FLIGHT_SQL_SERVER_SUBSTRAIT = 5_u32
+      # Oldest supported Substrait version (`6`).
+      FLIGHT_SQL_SERVER_SUBSTRAIT_MIN_VERSION = 6_u32
+      # Newest supported Substrait version (`7`).
+      FLIGHT_SQL_SERVER_SUBSTRAIT_MAX_VERSION = 7_u32
+      # Support for transactions and savepoints, a `SupportedTransaction` (`8`).
+      FLIGHT_SQL_SERVER_TRANSACTION = 8_u32
+      # Whether the server supports cancelling queries (`9`).
+      FLIGHT_SQL_SERVER_CANCEL = 9_u32
+      # Whether the server supports `CommandStatementIngest` (`10`).
+      FLIGHT_SQL_SERVER_BULK_INGESTION = 10_u32
+      # Whether `CommandStatementIngest` can be part of a transaction (`11`).
+      FLIGHT_SQL_SERVER_INGEST_TRANSACTIONS_SUPPORTED = 11_u32
+      # Timeout of statements in milliseconds, 0 for none (`100`).
+      FLIGHT_SQL_SERVER_STATEMENT_TIMEOUT = 100_u32
+      # Timeout of idle transactions in milliseconds, 0 for none (`101`).
+      FLIGHT_SQL_SERVER_TRANSACTION_TIMEOUT = 101_u32
       # Whether DDL statements can create/drop catalogs (`500`).
       SQL_DDL_CATALOG = 500_u32
       # Whether DDL statements can create/drop schemas (`501`).
@@ -103,6 +124,16 @@ module Arrow
       SQL_SEARCH_STRING_ESCAPE = 510_u32
       # Whether SQL transactions are supported (`554`).
       SQL_TRANSACTIONS_SUPPORTED = 554_u32
+    end
+
+    # Values of `SqlInfo::FLIGHT_SQL_SERVER_TRANSACTION`.
+    enum SupportedTransaction : Int32
+      # Transactions are not supported.
+      None = 0
+      # Transactions are supported, savepoints are not.
+      Transaction = 1
+      # Transactions and savepoints are supported.
+      Savepoint = 2
     end
 
     # Protobuf `google.protobuf.Any` wire envelope (field 1: `type_url`, field 2: `value`)
@@ -145,7 +176,7 @@ module Arrow
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ProtobufAny
         type_url = ""
         value = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then type_url = intern_type_url(r.read_slice)
           when 2 then value = r.read_bytes
@@ -331,7 +362,7 @@ module Arrow
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandStatementQuery
         query = ""
         tid : Bytes? = nil
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then query = r.read_string
           when 2 then tid = r.read_bytes
@@ -373,7 +404,7 @@ module Arrow
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : SubstraitPlan
         plan = Bytes.empty
         version = ""
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then plan = r.read_bytes
           when 2 then version = r.read_string
@@ -419,7 +450,7 @@ module Arrow
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandStatementSubstraitPlan
         plan : SubstraitPlan? = nil
         tid : Bytes? = nil
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then plan = SubstraitPlan.from_reader(r.read_sub_reader)
           when 2 then tid = r.read_bytes
@@ -457,7 +488,7 @@ module Arrow
       # Decodes a `TicketStatementQuery` from Protobuf `SliceReader` `r`.
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : TicketStatementQuery
         handle = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
@@ -491,7 +522,7 @@ module Arrow
       # Decodes a `CommandPreparedStatementQuery` from Protobuf `SliceReader` `r`.
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandPreparedStatementQuery
         handle = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
@@ -499,6 +530,120 @@ module Arrow
 
       # Decodes a `CommandPreparedStatementQuery` from Protobuf wire `bytes`.
       def self.from_protobuf(bytes : Bytes) : CommandPreparedStatementQuery
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
+    end
+
+    # Flight SQL command executing an ad-hoc statement that returns an affected row count
+    # (DML/DDL) rather than a result set. Sent through `DoPut`.
+    struct CommandStatementUpdate
+      # SQL statement text to execute.
+      getter query : String
+      # Optional opaque transaction handle.
+      getter transaction_id : Bytes?
+
+      # Creates a `CommandStatementUpdate` for `query` with optional `transaction_id`.
+      def initialize(@query : String, @transaction_id : Bytes? = nil)
+      end
+
+      # Encodes this message onto Protobuf writer `w`.
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
+        w.write_string_field(1, @query)
+        if tid = @transaction_id
+          w.write_message_field(2, tid)
+        end
+      end
+
+      # Serializes this message to Protobuf wire bytes.
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      # Decodes a `CommandStatementUpdate` from Protobuf `SliceReader` `r`.
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandStatementUpdate
+        query = ""
+        tid : Bytes? = nil
+        r.each_field(len: {1, 2}) do |fn, wt|
+          case fn
+          when 1 then query = r.read_string
+          when 2 then tid = r.read_bytes
+          else        r.skip(wt)
+          end
+        end
+        new(query, tid)
+      end
+
+      # Decodes a `CommandStatementUpdate` from Protobuf wire `bytes`.
+      def self.from_protobuf(bytes : Bytes) : CommandStatementUpdate
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
+    end
+
+    # Flight SQL command executing a prepared DML/DDL statement. Sent through `DoPut`, whose
+    # record batches carry the parameters (the statement runs once per row).
+    struct CommandPreparedStatementUpdate
+      # Opaque server-issued prepared statement handle.
+      getter prepared_statement_handle : Bytes
+
+      # Creates a `CommandPreparedStatementUpdate` referencing `prepared_statement_handle`.
+      def initialize(@prepared_statement_handle : Bytes)
+      end
+
+      # Encodes this message onto Protobuf writer `w`.
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
+        w.write_bytes_field(1, @prepared_statement_handle)
+      end
+
+      # Serializes this message to Protobuf wire bytes.
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      # Decodes a `CommandPreparedStatementUpdate` from Protobuf `SliceReader` `r`.
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandPreparedStatementUpdate
+        handle = Bytes.empty
+        r.each_field(len: {1}) do |fn, wt|
+          fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
+        end
+        new(handle)
+      end
+
+      # Decodes a `CommandPreparedStatementUpdate` from Protobuf wire `bytes`.
+      def self.from_protobuf(bytes : Bytes) : CommandPreparedStatementUpdate
+        from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
+      end
+    end
+
+    # Result payload returned by `DoPut` for the update commands.
+    struct DoPutUpdateResult
+      # Number of affected records, or `-1` when unknown.
+      getter record_count : Int64
+
+      # Creates a `DoPutUpdateResult` reporting `record_count` affected records.
+      def initialize(@record_count : Int64 = 0_i64)
+      end
+
+      # Encodes this message onto Protobuf writer `w`.
+      def encode_to(w : Arrow::Flight::Protobuf::FastWriterRef) : Nil
+        w.write_int64_field(1, @record_count)
+      end
+
+      # Serializes this message to Protobuf wire bytes.
+      def to_protobuf : Bytes
+        Arrow::Flight::Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      # Decodes a `DoPutUpdateResult` from Protobuf `SliceReader` `r`.
+      def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : DoPutUpdateResult
+        count = 0_i64
+        r.each_field(varint: {1}) do |fn, wt|
+          fn == 1 ? (count = r.read_int64) : r.skip(wt)
+        end
+        new(count)
+      end
+
+      # Decodes a `DoPutUpdateResult` from Protobuf wire `bytes`.
+      def self.from_protobuf(bytes : Bytes) : DoPutUpdateResult
         from_reader(Arrow::Flight::Protobuf::SliceReader.new(bytes))
       end
     end
@@ -531,7 +676,7 @@ module Arrow
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionCreatePreparedStatementRequest
         query = ""
         tid : Bytes? = nil
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then query = r.read_string
           when 2 then tid = r.read_bytes
@@ -582,7 +727,7 @@ module Arrow
         handle = Bytes.empty
         ds = Bytes.empty
         ps = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2, 3}) do |fn, wt|
           case fn
           when 1 then handle = r.read_bytes
           when 2 then ds = r.read_bytes
@@ -621,7 +766,7 @@ module Arrow
       # Decodes an `ActionClosePreparedStatementRequest` from Protobuf `SliceReader` `r`.
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionClosePreparedStatementRequest
         handle = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
@@ -657,7 +802,7 @@ module Arrow
       # Decodes a `DoPutPreparedStatementResult` from Protobuf `SliceReader` `r`.
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : DoPutPreparedStatementResult
         handle : Bytes? = nil
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (handle = r.read_bytes) : r.skip(wt)
         end
         new(handle)
@@ -703,7 +848,7 @@ module Arrow
       # Decodes an `ActionCancelQueryRequest` from Protobuf `SliceReader` `r`.
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionCancelQueryRequest
         info = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (info = r.read_bytes) : r.skip(wt)
         end
         new(info)
@@ -737,8 +882,8 @@ module Arrow
       # Decodes an `ActionCancelQueryResult` from Protobuf `SliceReader` `r`.
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : ActionCancelQueryResult
         code = 0_i32
-        r.each_field do |fn, wt|
-          fn == 1 ? (code = r.read_varint.to_i32) : r.skip(wt)
+        r.each_field(varint: {1}) do |fn, wt|
+          fn == 1 ? (code = r.read_int32) : r.skip(wt)
         end
         res = CancelResult.from_value?(code) || CancelResult::Unspecified
         new(res)
@@ -807,7 +952,7 @@ module Arrow
       def self.from_reader(r : Arrow::Flight::Protobuf::SliceReader) : CommandGetDbSchemas
         catalog : String? = nil
         pattern : String? = nil
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then catalog = r.read_string
           when 2 then pattern = r.read_string
@@ -880,7 +1025,7 @@ module Arrow
         table_pat : String? = nil
         types = [] of String
         inc_schema = false
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2, 3, 4}, varint: {5}) do |fn, wt|
           case fn
           when 1 then catalog = r.read_string
           when 2 then schema_pat = r.read_string
@@ -1022,10 +1167,10 @@ module Arrow
         Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      # Result schema for `CommandGetSqlInfo` (`info_name`, `value`).
+      # Result schema for `CommandGetSqlInfo` (`info_name`, `value`); see `InfoValues`.
       GET_SQL_INFO = Arrow::Schema.new([
         Arrow::Field.new("info_name", Arrow::DataType.uint32, nullable: false),
-        Arrow::Field.new("value", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("value", InfoValues.union_type("bigint_value", nullable: false), nullable: false),
       ])
 
       # Returns the canonical `CommandGetCatalogs` result schema.

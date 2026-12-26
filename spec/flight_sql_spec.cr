@@ -174,28 +174,12 @@ private class TestFlightSqlService
     Arrow::SingleBatchStream.new(schema, batch)
   end
 
-  def do_get_sql_info(cmd : Arrow::FlightSql::CommandGetSqlInfo) : Arrow::BatchStream
-    schema = Arrow::FlightSql::FlightSqlSchemas.get_sql_info
-    all = {
+  def sql_info : Hash(UInt32, Arrow::FlightSql::InfoValue)
+    {
       Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_NAME    => "ArrowTestSQL",
       Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_VERSION => "1.0.0",
-      Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_SQL     => "true",
-    }
-    keys = [] of UInt32
-    vals = [] of String
-    target_keys = cmd.info.empty? ? all.keys : cmd.info
-    target_keys.each do |k|
-      if v = all[k]?
-        keys << k
-        vals << v
-      end
-    end
-    return Arrow::SingleBatchStream.new(schema, nil) if keys.empty?
-    batch = Arrow::RecordBatch.new(schema, [
-      Arrow::UInt32Array.from_values(keys, pool: @pool).as(Arrow::ColumnArray),
-      Arrow::Utf8ViewArray.from_values(vals, pool: @pool).as(Arrow::ColumnArray),
-    ])
-    Arrow::SingleBatchStream.new(schema, batch)
+      Arrow::FlightSql::SqlInfo::FLIGHT_SQL_SERVER_SQL     => true,
+    } of UInt32 => Arrow::FlightSql::InfoValue
   end
 
   private def build_result_stream(min_id : Int64) : Arrow::BatchStream
